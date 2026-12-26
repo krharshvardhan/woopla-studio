@@ -27,8 +27,9 @@ woopla-studio/
 ├── .gitignore          # Ignores node_modules, dist, .env, .agent-backup, .DS_Store, local snapshots
 ├── src/                # Core TypeScript source modules
 │   ├── model.ts        # Unified provider/model factory (Phase 1)
-│   ├── tools.ts        # Orthogonal Zod-typed agent tools (Phase 1)
-│   └── index.ts        # CLI entrypoint & readline loop (Phase 1)
+│   ├── safety.ts       # Modes, path lock, blocklist, backups, loop breaker (Phase 2)
+│   ├── tools.ts        # Orthogonal Zod-typed agent tools (Phase 1, guarded Phase 2)
+│   └── index.ts        # CLI entrypoint & readline loop (Phase 1–2)
 └── test-repo/          # Safe JS calculator sandbox with 2 intentional bugs & failing test.js
 ```
 
@@ -43,8 +44,8 @@ woopla-studio/
 
 ## Roadmap & Status
 - **Phase 0 — Foundations:** `AGENTS.md`, TS project setup, dependencies, `bin` entry for `woopla`, `.env.example`, `.gitignore`, and `test-repo/` sandbox. *(Done — verified)*
-- **Phase 1 — Core Engine:** `src/model.ts`, `src/tools.ts`, `src/index.ts`. *(Done — awaiting approval)*
-- **Phase 2 — Safety & Undo:** Permission modes (`read-only`, `ask`, `auto`), hidden backups & `/undo`, blocklist, path lock, loop breaker. *(Not started)*
+- **Phase 1 — Core Engine:** `src/model.ts`, `src/tools.ts`, `src/index.ts`. *(Done — verified & pushed)*
+- **Phase 2 — Safety & Undo:** Permission modes (`read-only`, `ask`, `auto`), hidden backups & `/undo`, blocklist, path lock, loop breaker. *(Done — awaiting approval)*
 - **Phase 3 — Multi-Model Resilience:** 3-tier fuzzy `edit_file`, read-before-edit guard, shell output truncation, `search_code` tool. *(Not started)*
 - **Phase 4 — Memory, Context & Cost:** Auto-load `AGENTS.md`, cache-friendly static prompt layout, token/cost tracking, auto-compaction. *(Not started)*
 - **Phase 5 — Differentiators:** Role-based model routing (`planner`, `explorer`, `coder`, `summarizer`), `429` rate-limit failover. *(Not started)*
@@ -54,10 +55,15 @@ woopla-studio/
 - `npm run typecheck` (`npx tsc --noEmit`) — Strict TypeScript check with no emit.
 - `npm run build` (`tsc`) — Compile `src/` to `dist/` (powers the `woopla` bin entry at `./dist/index.js`).
 - `npm run dev` (`tsx src/index.ts`) — Run the CLI directly from TypeScript.
-- `npm start` (`node dist/index.js`) — Run the compiled CLI (`--model <provider>`, `--help`, `--version`).
+- `npm start` (`node dist/index.js`) — Run the compiled CLI (`--model <provider>`, `--mode <read-only|ask|auto>`, `--help`, `--version`).
 - `npm run test:sandbox` (`node test-repo/test.js`) — Run the calculator sandbox tests (intentionally fails on 2 bugs until tested with Woopla Studio).
 
 ## Phase 1 Module Notes
 - `src/model.ts`: Exports `getModel(choice)`, `resolveModelInfo(choice)`, `isModelChoice`, `SUPPORTED_MODELS`. Uses `.chat(modelId)` for OpenAI-compatible hosts (`openrouter`, `groq`, `ollama`) so Chat Completions endpoints work cleanly with `@ai-sdk/openai` v4.
 - `src/tools.ts`: Exports `createAgentTools(cwd)`, `MAX_READ_CHARS` (`15_000`), and `COMMAND_TIMEOUT_MS` (`60_000`) with 4 Zod-validated tools (`list_files`, `read_file`, `edit_file`, `run_command`). `run_command` enforces `CI=true`, `PAGER=cat`, and a 60s timeout.
 - `src/index.ts`: Interactive `readline/promises` CLI loop using `generateText` (`ai` v7) with `stopWhen: stepCountIs(15)` and live `[tool]` / `[result]` step logging.
+
+## Phase 2 Module Notes
+- `src/safety.ts`: Exports `EXECUTION_MODES`, `normalizeExecutionMode`, `resolveSafePath` (path-traversal & symlink-escape lock), `checkSensitivePath` (blocks `.env`, `.env.*` except `.env.example`, `.ssh/`, `.git/config`, `*.pem`, `id_rsa`), `BackupManager` (`.agent-backup/` + `manifest.json` stack, max 50 entries, `undo()`), and `LoopBreaker` (trips after 3 identical consecutive errors).
+- `src/tools.ts`: Accepts `{ mode, confirm, backupManager }`. Enforces `read-only` blocks, `ask` approval prompts (fail-closed if no `confirm` callback), path lock, hard blocklist, and pre-edit backup snapshots. Validates unique matches before prompting or backing up.
+- `src/index.ts`: Adds `--mode <read-only|ask|auto>`, `Approve? (y/n)` terminal prompt, `/undo`, and `LoopBreaker` integrated via `stopWhen: [stepCountIs(15), () => trippedStatus !== null]`.

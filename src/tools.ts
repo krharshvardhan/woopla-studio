@@ -3,14 +3,29 @@ import { readdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { tool } from 'ai';
 import { z } from 'zod';
+import {
+  BACKUP_DIR_NAME,
+  BackupManager,
+  checkSensitivePath,
+  resolveSafePath,
+  type ExecutionMode,
+} from './safety.js';
 
 export const MAX_READ_CHARS = 15_000;
 export const COMMAND_TIMEOUT_MS = 60_000;
 const COMMAND_MAX_BUFFER = 5 * 1024 * 1024;
-const IGNORED_DIRS = new Set(['node_modules', '.git', 'dist']);
+const IGNORED_DIRS = new Set(['node_modules', '.git', 'dist', BACKUP_DIR_NAME]);
 
-function resolveTarget(cwd: string, targetPath: string): string {
-  return path.resolve(cwd, targetPath);
+export interface ApprovalRequest {
+  toolName: 'edit_file' | 'run_command';
+  target: string;
+  preview: string;
+}
+
+export interface AgentToolOptions {
+  mode?: ExecutionMode;
+  confirm?: (request: ApprovalRequest) => Promise<boolean>;
+  backupManager?: BackupManager;
 }
 
 async function collectFiles(
@@ -27,11 +42,20 @@ async function collectFiles(
     const relativePath = path.relative(rootDir, fullPath).replaceAll('\\', '/');
 
     if (entry.isDirectory()) {
+      if (entry.name === BACKUP_DIR_NAME) {
+        continue;
+      }
+      if (checkSensitivePath(relativePath).blocked) {
+        continue;
+      }
       results.push(`${relativePath}/`);
       if (recursive && !IGNORED_DIRS.has(entry.name)) {
         await collectFiles(rootDir, fullPath, true, results);
       }
     } else {
+      if (checkSensitivePath(relativePath).blocked) {
+        continue;
+      }
       results.push(relativePath);
     }
   }
@@ -83,10 +107,38 @@ function formatError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+function truncatePreview(text: string, maxLen = 120): string {
+  const singleLine = text.replaceAll('\r\n', '\n').replaceAll('\n', '\\n');
+  if (singleLine.length <= maxLen) {
+    return singleLine;
+  }
+  return `${singleLine.slice(0, maxLen)}…`;
+}
+
 /**
- * Builds the 4 orthogonal Phase 1 agent tools bound to the given working directory.
+ * Builds the 4 orthogonal agent tools bound to `cwd` with Phase 2 safety guards:
+ * execution modes, hard blocklist, path-traversal lock, and backup snapshots.
  */
-export function createAgentTools(cwd: string = process.cwd()) {
+export function createAgentTools(
+  cwd: string = process.cwd(),
+  options: AgentToolOptions = {},
+) {
+  const mode: ExecutionMode = options.mode ?? 'ask';
+  const backupManager = options.backupManager ?? new BackupManager(cwd);
+
+  const requestApproval = async (request: ApprovalRequest): Promise<boolean> => {
+    if (mode === 'auto') {
+      return true;
+    }
+    if (mode === 'read-only') {
+      return false;
+    }
+    if (!options.confirm) {
+      return false;
+    }
+    return options.confirm(request);
+  };
+
   return {
     list_files: tool({
       description:
@@ -100,14 +152,22 @@ export function createAgentTools(cwd: string = process.cwd()) {
           .boolean()
           .default(false)
           .describe(
-            'When true, recurse into subdirectories (skips node_modules, .git, dist).',
+            'When true, recurse into subdirectories (skips node_modules, .git, dist, .agent-backup).',
           ),
       }),
       execute: async ({ dir, recursive }) => {
         try {
-          const targetDir = resolveTarget(cwd, dir);
+          const safe = await resolveSafePath(cwd, dir);
+          if (!safe.ok) {
+            return { ok: false as const, error: safe.error };
+          }
+          const sensitive = checkSensitivePath(safe.relativePath);
+          if (sensitive.blocked) {
+            return { ok: false as const, error: sensitive.reason };
+          }
+
           const entries: string[] = [];
-          await collectFiles(cwd, targetDir, recursive, entries);
+          await collectFiles(cwd, safe.resolved, recursive, entries);
           return {
             ok: true as const,
             dir,
@@ -133,12 +193,20 @@ export function createAgentTools(cwd: string = process.cwd()) {
       }),
       execute: async ({ path: filePath }) => {
         try {
-          const fullPath = resolveTarget(cwd, filePath);
-          const content = await readFile(fullPath, 'utf8');
+          const safe = await resolveSafePath(cwd, filePath);
+          if (!safe.ok) {
+            return { ok: false as const, error: safe.error };
+          }
+          const sensitive = checkSensitivePath(safe.relativePath);
+          if (sensitive.blocked) {
+            return { ok: false as const, error: sensitive.reason };
+          }
+
+          const content = await readFile(safe.resolved, 'utf8');
           const truncated = content.length > MAX_READ_CHARS;
           return {
             ok: true as const,
-            path: filePath,
+            path: safe.relativePath,
             totalChars: content.length,
             truncated,
             content: truncated
@@ -156,7 +224,7 @@ export function createAgentTools(cwd: string = process.cwd()) {
 
     edit_file: tool({
       description:
-        'Apply an exact search-and-replace patch to an existing file. The search block must match exactly once.',
+        'Apply an exact search-and-replace patch to an existing file. The search block must match exactly once. Creates a backup in .agent-backup/ before writing.',
       inputSchema: z.object({
         path: z
           .string()
@@ -172,14 +240,29 @@ export function createAgentTools(cwd: string = process.cwd()) {
       }),
       execute: async ({ path: filePath, search, replace }) => {
         try {
-          const fullPath = resolveTarget(cwd, filePath);
-          const original = await readFile(fullPath, 'utf8');
+          if (mode === 'read-only') {
+            return {
+              ok: false as const,
+              error: 'Blocked: edit_file is disabled in read-only mode.',
+            };
+          }
+
+          const safe = await resolveSafePath(cwd, filePath);
+          if (!safe.ok) {
+            return { ok: false as const, error: safe.error };
+          }
+          const sensitive = checkSensitivePath(safe.relativePath);
+          if (sensitive.blocked) {
+            return { ok: false as const, error: sensitive.reason };
+          }
+
+          const original = await readFile(safe.resolved, 'utf8');
           const firstIndex = original.indexOf(search);
 
           if (firstIndex === -1) {
             return {
               ok: false as const,
-              error: `Search block not found in "${filePath}". Ensure exact whitespace and indentation match.`,
+              error: `Search block not found in "${safe.relativePath}". Ensure exact whitespace and indentation match.`,
             };
           }
 
@@ -187,20 +270,41 @@ export function createAgentTools(cwd: string = process.cwd()) {
           if (secondIndex !== -1) {
             return {
               ok: false as const,
-              error: `Search block matched multiple locations in "${filePath}". Provide more surrounding context so it matches once.`,
+              error: `Search block matched multiple locations in "${safe.relativePath}". Provide more surrounding context so it matches once.`,
             };
           }
+
+          if (mode === 'ask') {
+            const approved = await requestApproval({
+              toolName: 'edit_file',
+              target: safe.relativePath,
+              preview: `replace "${truncatePreview(search)}" -> "${truncatePreview(replace)}"`,
+            });
+            if (!approved) {
+              return {
+                ok: false as const,
+                denied: true as const,
+                error: `User denied edit_file on "${safe.relativePath}".`,
+              };
+            }
+          }
+
+          const backup = await backupManager.backupFile(
+            safe.relativePath,
+            safe.resolved,
+          );
 
           const updated =
             original.slice(0, firstIndex) +
             replace +
             original.slice(firstIndex + search.length);
 
-          await writeFile(fullPath, updated, 'utf8');
+          await writeFile(safe.resolved, updated, 'utf8');
           return {
             ok: true as const,
-            path: filePath,
-            message: `Updated "${filePath}" (replaced ${search.length} chars with ${replace.length} chars).`,
+            path: safe.relativePath,
+            backupId: backup.id,
+            message: `Updated "${safe.relativePath}" (replaced ${search.length} chars with ${replace.length} chars; backup saved).`,
           };
         } catch (err) {
           return {
@@ -218,6 +322,28 @@ export function createAgentTools(cwd: string = process.cwd()) {
         command: z.string().min(1).describe('Shell command to execute.'),
       }),
       execute: async ({ command }) => {
+        if (mode === 'read-only') {
+          return {
+            ok: false as const,
+            error: 'Blocked: run_command is disabled in read-only mode.',
+          };
+        }
+
+        if (mode === 'ask') {
+          const approved = await requestApproval({
+            toolName: 'run_command',
+            target: command,
+            preview: command,
+          });
+          if (!approved) {
+            return {
+              ok: false as const,
+              denied: true as const,
+              error: `User denied run_command: "${truncatePreview(command)}".`,
+            };
+          }
+        }
+
         return executeShellCommand(command, cwd);
       },
     }),

@@ -4,7 +4,16 @@ import { stdin, stdout } from 'node:process';
 import { createInterface } from 'node:readline/promises';
 import { generateText, stepCountIs, type ModelMessage } from 'ai';
 import { getModel, resolveModelInfo, SUPPORTED_MODELS } from './model.js';
-import { createAgentTools } from './tools.js';
+import {
+  BackupManager,
+  EXECUTION_MODES,
+  LOOP_BREAKER_THRESHOLD,
+  LoopBreaker,
+  normalizeExecutionMode,
+  type ExecutionMode,
+  type LoopBreakerStatus,
+} from './safety.js';
+import { createAgentTools, type ApprovalRequest } from './tools.js';
 
 const MAX_STEPS = 15;
 const VERSION = '0.1.0';
@@ -13,16 +22,19 @@ const SYSTEM_PROMPT = [
   'You are Woopla Studio, a local-first AI coding agent running inside the user workspace.',
   'Use the provided tools (list_files, read_file, edit_file, run_command) to inspect files, make minimal targeted edits, and verify your changes.',
   'Always read a file before editing it. After making edits, run relevant tests or checks when appropriate and summarize what changed.',
+  'Respect workspace safety rules: sensitive files (.env, .ssh/, .git/config, *.pem, id_rsa) and paths outside the workspace are strictly blocked.',
 ].join('\n');
 
 interface CliOptions {
   modelChoice: string;
+  mode: ExecutionMode;
   help: boolean;
   version: boolean;
 }
 
 function parseArgs(argv: string[]): CliOptions {
   let modelChoice = process.env.WOOPLA_MODEL ?? 'gemini';
+  let modeRaw = process.env.WOOPLA_MODE ?? 'ask';
   let help = false;
   let version = false;
 
@@ -35,18 +47,38 @@ function parseArgs(argv: string[]): CliOptions {
     } else if (arg === '--model' || arg === '-m') {
       const next = argv[i + 1];
       if (!next) {
-        throw new Error(`Flag ${arg} requires a model choice (${SUPPORTED_MODELS.join(', ')}).`);
+        throw new Error(
+          `Flag ${arg} requires a model choice (${SUPPORTED_MODELS.join(', ')}).`,
+        );
       }
       modelChoice = next;
       i += 1;
     } else if (arg?.startsWith('--model=')) {
       modelChoice = arg.slice('--model='.length);
+    } else if (arg === '--mode') {
+      const next = argv[i + 1];
+      if (!next) {
+        throw new Error(
+          `Flag ${arg} requires a mode (${EXECUTION_MODES.join(', ')}).`,
+        );
+      }
+      modeRaw = next;
+      i += 1;
+    } else if (arg?.startsWith('--mode=')) {
+      modeRaw = arg.slice('--mode='.length);
     } else if (arg) {
-      throw new Error(`Unknown argument "${arg}". Run "woopla --help" for usage.`);
+      throw new Error(
+        `Unknown argument "${arg}". Run "woopla --help" for usage.`,
+      );
     }
   }
 
-  return { modelChoice, help, version };
+  return {
+    modelChoice,
+    mode: normalizeExecutionMode(modeRaw),
+    help,
+    version,
+  };
 }
 
 function printHelp(): void {
@@ -57,10 +89,12 @@ Usage:
 
 Options:
   -m, --model <provider>  Model provider (${SUPPORTED_MODELS.join(' | ')})
+  --mode <mode>           Execution mode (${EXECUTION_MODES.join(' | ')}, default: ask)
   -v, --version           Print version and exit
   -h, --help              Show this help message
 
 In-session commands:
+  /undo                   Restore the last edited file from .agent-backup/
   /clear                  Clear conversation history
   /exit, exit, quit       Exit Woopla Studio`);
 }
@@ -73,12 +107,35 @@ function formatCompactJson(value: unknown, maxLen = 140): string {
   return `${serialized.slice(0, maxLen)}…`;
 }
 
+function extractToolError(output: unknown): string | null {
+  if (typeof output !== 'object' || output === null) {
+    return null;
+  }
+  const record = output as Record<string, unknown>;
+  if (record.denied === true) {
+    return null;
+  }
+  if (record.ok === false) {
+    if (typeof record.error === 'string') {
+      return record.error;
+    }
+    const stderr = typeof record.stderr === 'string' ? record.stderr.trim() : '';
+    const exitLabel = `exitCode=${String(record.exitCode ?? 'unknown')}`;
+    return stderr ? `${exitLabel}: ${stderr.slice(0, 200)}` : exitLabel;
+  }
+  return null;
+}
+
 function formatToolResultSummary(output: unknown): string {
   if (typeof output !== 'object' || output === null) {
     return formatCompactJson(output);
   }
 
   const record = output as Record<string, unknown>;
+  if (record.denied === true) {
+    return `DENIED: ${formatCompactJson(record.error ?? 'cancelled by user', 120)}`;
+  }
+
   if (record.ok === false) {
     const detail =
       typeof record.error === 'string'
@@ -122,19 +179,42 @@ async function main(): Promise<void> {
   const modelInfo = resolveModelInfo(options.modelChoice);
   const model = getModel(options.modelChoice);
   const cwd = process.cwd();
-  const tools = createAgentTools(cwd);
+  const backupManager = new BackupManager(cwd);
+  const loopBreaker = new LoopBreaker(LOOP_BREAKER_THRESHOLD);
   const messages: ModelMessage[] = [];
-
-  console.log(
-    `Woopla Studio v${VERSION} | model: ${modelInfo.provider} (${modelInfo.modelId}) | cwd: ${cwd}`,
-  );
-  console.log('Type your task, "/clear" to reset context, or "exit" to quit.\n');
 
   const rl = createInterface({ input: stdin, output: stdout });
   const closeHandler = () => {
     rl.close();
   };
   process.once('SIGINT', closeHandler);
+
+  const confirmAction = async (request: ApprovalRequest): Promise<boolean> => {
+    console.log(`\n  [approval] ${request.toolName} -> ${request.target}`);
+    if (request.toolName === 'edit_file') {
+      console.log(`             ${request.preview}`);
+    }
+    try {
+      const answer = await rl.question('  Approve? (y/n): ');
+      const normalized = answer.trim().toLowerCase();
+      return normalized === 'y' || normalized === 'yes';
+    } catch {
+      return false;
+    }
+  };
+
+  const tools = createAgentTools(cwd, {
+    mode: options.mode,
+    confirm: confirmAction,
+    backupManager,
+  });
+
+  console.log(
+    `Woopla Studio v${VERSION} | model: ${modelInfo.provider} (${modelInfo.modelId}) | mode: ${options.mode} | cwd: ${cwd}`,
+  );
+  console.log(
+    'Type your task, "/undo" to revert last edit, "/clear" to reset context, or "exit" to quit.\n',
+  );
 
   try {
     while (true) {
@@ -156,44 +236,101 @@ async function main(): Promise<void> {
 
       if (input === '/clear') {
         messages.length = 0;
+        loopBreaker.reset();
         console.log('Conversation cleared.\n');
         continue;
       }
 
-      messages.push({ role: 'user', content: input });
-
-      try {
-        const result = await generateText({
-          model,
-          system: SYSTEM_PROMPT,
-          messages,
-          tools,
-          stopWhen: stepCountIs(MAX_STEPS),
-          onStepFinish: (step) => {
-            for (const call of step.toolCalls) {
-              console.log(
-                `  [tool] ${call.toolName}(${formatCompactJson(call.input)})`,
-              );
-            }
-            for (const res of step.toolResults) {
-              console.log(
-                `  [result] ${res.toolName} -> ${formatToolResultSummary(res.output)}`,
-              );
-            }
-          },
-        });
-
-        messages.push(...result.response.messages);
-
-        if (result.text.trim()) {
-          console.log(`\n${result.text.trim()}\n`);
+      if (input === '/undo') {
+        const result = await backupManager.undo();
+        if (result.ok) {
+          console.log(
+            `Restored "${result.restoredPath}" from backup (${result.remaining} backup(s) remaining).\n`,
+          );
         } else {
-          console.log('\n(No text response returned.)\n');
+          console.log(`${result.error}\n`);
         }
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        console.error(`\n[error] ${message}\n`);
-        messages.pop();
+        continue;
+      }
+
+      messages.push({ role: 'user', content: input });
+      loopBreaker.reset();
+
+      let continueTurn = true;
+      while (continueTurn) {
+        continueTurn = false;
+        let trippedStatus: LoopBreakerStatus | null = null;
+
+        try {
+          const result = await generateText({
+            model,
+            system: SYSTEM_PROMPT,
+            messages,
+            tools,
+            stopWhen: [stepCountIs(MAX_STEPS), () => trippedStatus !== null],
+            onStepFinish: (step) => {
+              for (const call of step.toolCalls) {
+                console.log(
+                  `  [tool] ${call.toolName}(${formatCompactJson(call.input)})`,
+                );
+              }
+              for (const res of step.toolResults) {
+                console.log(
+                  `  [result] ${res.toolName} -> ${formatToolResultSummary(res.output)}`,
+                );
+
+                const record =
+                  typeof res.output === 'object' && res.output !== null
+                    ? (res.output as Record<string, unknown>)
+                    : null;
+                if (record?.denied === true) {
+                  continue;
+                }
+
+                const status = loopBreaker.recordResult(
+                  res.toolName,
+                  extractToolError(res.output),
+                );
+                if (status.tripped) {
+                  trippedStatus = status;
+                }
+              }
+            },
+          });
+
+          messages.push(...result.response.messages);
+
+          if (trippedStatus !== null) {
+            const tripped = trippedStatus as LoopBreakerStatus;
+            console.warn(
+              `\n[loop-breaker] Paused after ${tripped.count} identical consecutive errors from "${tripped.toolName}": ${tripped.error}\n`,
+            );
+            let followUp = '';
+            try {
+              followUp = (
+                await rl.question(
+                  'How would you like to proceed? (type guidance to continue, or press Enter to pause): ',
+                )
+              ).trim();
+            } catch {
+              followUp = '';
+            }
+
+            loopBreaker.reset();
+            if (followUp) {
+              messages.push({ role: 'user', content: followUp });
+              continueTurn = true;
+            }
+          } else if (result.text.trim()) {
+            console.log(`\n${result.text.trim()}\n`);
+          } else {
+            console.log('\n(No text response returned.)\n');
+          }
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          console.error(`\n[error] ${message}\n`);
+          messages.pop();
+        }
       }
     }
   } finally {
