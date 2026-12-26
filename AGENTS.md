@@ -39,7 +39,7 @@ woopla-studio/
 4. **Zero-Cost & Local-First:** Never introduce paid cloud dependencies, hosted services, or databases.
 5. **Security & Secrets:** Never hardcode API keys, read real secrets, or commit `.env`. Only commit `.env.example` with empty/placeholder values.
 6. **Modularity & Strict Typing:** Keep modules small, focused, and strictly typed. Validate external and tool inputs with `zod`. Avoid `any`.
-7. **Git Workflow:** After every verified phase, create a clean Git commit and ask the user before pushing to `origin main`.
+7. **Git Workflow:** After every verified phase or action, create a clean Git commit and push it directly to `origin main`.
 
 ## Roadmap & Status
 - **Phase 0 — Foundations:** `AGENTS.md`, TS project setup, dependencies, `bin` entry for `woopla`, `.env.example`, `.gitignore`, and `test-repo/` sandbox. *(Done — verified)*
