@@ -3,6 +3,14 @@ import 'dotenv/config';
 import { stdin, stdout } from 'node:process';
 import { createInterface } from 'node:readline/promises';
 import { generateText, stepCountIs, type ModelMessage } from 'ai';
+import { render } from 'ink';
+import React from 'react';
+import {
+  configExists,
+  loadConfig,
+  runSetupWizard,
+  type WooplaConfig,
+} from './config.js';
 import {
   buildSystemPrompt,
   compactMessages,
@@ -11,7 +19,13 @@ import {
   shouldCompact,
 } from './context.js';
 import { CostTracker } from './cost.js';
-import { getModel, resolveModelInfo, SUPPORTED_MODELS } from './model.js';
+import {
+  getModel,
+  isModelChoice,
+  resolveModelInfo,
+  SUPPORTED_MODELS,
+  type ModelChoice,
+} from './model.js';
 import {
   isProviderConfigured,
   MODEL_ROLES,
@@ -32,20 +46,24 @@ import {
   type ApprovalRequest,
   type FileReadMeta,
 } from './tools.js';
+import { App, type TurnCallbacks, type UiStats } from './ui/App.js';
+import type { DiffLine } from './ui/diff.js';
 
 const MAX_STEPS = 15;
-const VERSION = '0.1.0';
+const VERSION = '1.0.0';
 
 interface CliOptions {
-  modelChoice: string;
-  mode: ExecutionMode;
+  modelChoice?: string;
+  modeRaw?: string;
+  plain: boolean;
   help: boolean;
   version: boolean;
 }
 
 function parseArgs(argv: string[]): CliOptions {
-  let modelChoice = process.env.WOOPLA_MODEL ?? 'gemini';
-  let modeRaw = process.env.WOOPLA_MODE ?? 'ask';
+  let modelChoice: string | undefined;
+  let modeRaw: string | undefined;
+  let plain = false;
   let help = false;
   let version = false;
 
@@ -55,6 +73,8 @@ function parseArgs(argv: string[]): CliOptions {
       help = true;
     } else if (arg === '--version' || arg === '-v') {
       version = true;
+    } else if (arg === '--plain') {
+      plain = true;
     } else if (arg === '--model' || arg === '-m') {
       const next = argv[i + 1];
       if (!next) {
@@ -77,6 +97,9 @@ function parseArgs(argv: string[]): CliOptions {
       i += 1;
     } else if (arg?.startsWith('--mode=')) {
       modeRaw = arg.slice('--mode='.length);
+    } else if (arg && !arg.startsWith('-') && isModelChoice(arg.toLowerCase())) {
+      // Allow shorthand such as `woopla --plain gemini`
+      modelChoice = arg.toLowerCase();
     } else if (arg) {
       throw new Error(
         `Unknown argument "${arg}". Run "woopla --help" for usage.`,
@@ -84,23 +107,19 @@ function parseArgs(argv: string[]): CliOptions {
     }
   }
 
-  return {
-    modelChoice,
-    mode: normalizeExecutionMode(modeRaw),
-    help,
-    version,
-  };
+  return { modelChoice, modeRaw, plain, help, version };
 }
 
 function printHelp(): void {
   console.log(`Woopla Studio v${VERSION} — Local-first, model-agnostic AI coding agent CLI
 
 Usage:
-  woopla [options]
+  woopla [options] [provider]
 
 Options:
   -m, --model <provider>  Model provider (${SUPPORTED_MODELS.join(' | ')})
   --mode <mode>           Execution mode (${EXECUTION_MODES.join(' | ')}, default: ask)
+  --plain                 Use plain readline loop instead of the Ink TUI
   -v, --version           Print version and exit
   -h, --help              Show this help message
 
@@ -110,6 +129,7 @@ In-session commands:
   /undo                   Restore the last edited file from .agent-backup/
   /cost                   Show session token usage, estimated cost, and tool calls
   /compact                Summarize older turns to free context window
+  /setup                  Re-run setup wizard (~/.woopla/config.json)
   /clear                  Clear conversation history
   /exit, exit, quit       Exit Woopla Studio`);
 }
@@ -182,36 +202,57 @@ function formatToolResultSummary(output: unknown): string {
   return 'ok';
 }
 
-async function main(): Promise<void> {
-  const options = parseArgs(process.argv.slice(2));
-
-  if (options.help) {
-    printHelp();
-    return;
+function formatToolCallLabel(toolName: string, input: unknown): string {
+  if (typeof input === 'object' && input !== null) {
+    const rec = input as Record<string, unknown>;
+    if (typeof rec.path === 'string') {
+      return `${toolName}(${rec.path})`;
+    }
+    if (typeof rec.command === 'string') {
+      return `${toolName}(${formatCompactJson(rec.command, 60)})`;
+    }
+    if (typeof rec.query === 'string') {
+      return `${toolName}(${formatCompactJson(rec.query, 40)})`;
+    }
+    if (typeof rec.dir === 'string') {
+      return `${toolName}(${rec.dir})`;
+    }
   }
+  return `${toolName}(${formatCompactJson(input, 50)})`;
+}
 
-  if (options.version) {
-    console.log(VERSION);
-    return;
-  }
+function buildStats(
+  router: ModelRouter,
+  costTracker: CostTracker,
+  mode: ExecutionMode,
+): UiStats {
+  const coder = router.getAllRoles().coder;
+  const snap = costTracker.getSnapshot();
+  return {
+    modelLabel: `${coder.provider} (${coder.modelId})`,
+    mode,
+    totalTokens: snap.totalTokens,
+    estimatedCostUsd: snap.estimatedCostUsd,
+    freeTier: snap.freeTier,
+  };
+}
 
-  const modelInfo = resolveModelInfo(options.modelChoice);
-  // Fail fast if the initial CLI model is missing its required API key.
-  getModel(options.modelChoice);
-  const router = new ModelRouter(modelInfo.provider);
-  const cwd = process.cwd();
-  const repoAgents = await loadRepoAgentsMd(cwd);
-  // Locked once at startup so static sections stay cache-friendly across turns.
-  const systemPrompt = buildSystemPrompt(
-    repoAgents.found ? repoAgents.content : undefined,
-  );
-  const costTracker = new CostTracker(modelInfo.provider, modelInfo.modelId);
-  const backupManager = new BackupManager(cwd);
-  const loopBreaker = new LoopBreaker(LOOP_BREAKER_THRESHOLD);
-  const readFiles = new Set<string>();
-  const readMeta = new Map<string, FileReadMeta>();
-  const messages: ModelMessage[] = [];
+interface SessionContext {
+  cwd: string;
+  mode: ExecutionMode;
+  systemPrompt: string;
+  agentsMdNote?: string;
+  router: ModelRouter;
+  costTracker: CostTracker;
+  backupManager: BackupManager;
+  loopBreaker: LoopBreaker;
+  readFiles: Set<string>;
+  readMeta: Map<string, FileReadMeta>;
+  messages: ModelMessage[];
+  savedConfig: WooplaConfig | null;
+}
 
+async function runPlainSession(ctx: SessionContext): Promise<void> {
   const rl = createInterface({ input: stdin, output: stdout });
   const closeHandler = () => {
     rl.close();
@@ -232,24 +273,23 @@ async function main(): Promise<void> {
     }
   };
 
-  const tools = createAgentTools(cwd, {
-    mode: options.mode,
+  const tools = createAgentTools(ctx.cwd, {
+    mode: ctx.mode,
     confirm: confirmAction,
-    backupManager,
-    readFiles,
-    readMeta,
+    backupManager: ctx.backupManager,
+    readFiles: ctx.readFiles,
+    readMeta: ctx.readMeta,
   });
 
+  const coderInfo = ctx.router.getAllRoles().coder;
   console.log(
-    `Woopla Studio v${VERSION} | model: ${modelInfo.provider} (${modelInfo.modelId}) | mode: ${options.mode} | cwd: ${cwd}`,
+    `Woopla Studio v${VERSION} | model: ${coderInfo.provider} (${coderInfo.modelId}) | mode: ${ctx.mode} | cwd: ${ctx.cwd}`,
   );
-  if (repoAgents.found) {
-    console.log(
-      `Loaded ${repoAgents.path} (${repoAgents.content.length} chars${repoAgents.truncated ? ', truncated' : ''}) into static system prompt.`,
-    );
+  if (ctx.agentsMdNote) {
+    console.log(ctx.agentsMdNote);
   }
   console.log(
-    'Commands: "/models", "/model <role> <provider>", "/undo", "/cost", "/compact", "/clear", or "exit".\n',
+    'Commands: "/models", "/model <role> <provider>", "/undo", "/cost", "/compact", "/setup", "/clear", or "exit".\n',
   );
 
   try {
@@ -271,16 +311,32 @@ async function main(): Promise<void> {
       }
 
       if (input === '/clear') {
-        messages.length = 0;
-        readFiles.clear();
-        readMeta.clear();
-        loopBreaker.reset();
+        ctx.messages.length = 0;
+        ctx.readFiles.clear();
+        ctx.readMeta.clear();
+        ctx.loopBreaker.reset();
         console.log('Conversation cleared.\n');
         continue;
       }
 
+      if (input === '/setup') {
+        const updated = await runSetupWizard({
+          rl,
+          defaults: ctx.savedConfig ?? {
+            defaultProvider: ctx.router.getRoleProvider('coder'),
+            defaultMode: ctx.mode,
+          },
+        });
+        ctx.savedConfig = updated;
+        ctx.router.setRoleProvider('planner', updated.roles?.planner ?? updated.defaultProvider);
+        ctx.router.setRoleProvider('explorer', updated.roles?.explorer ?? updated.defaultProvider);
+        ctx.router.setRoleProvider('coder', updated.roles?.coder ?? updated.defaultProvider);
+        ctx.router.setRoleProvider('summarizer', updated.roles?.summarizer ?? updated.defaultProvider);
+        continue;
+      }
+
       if (input === '/models') {
-        console.log(`${router.formatRoles()}\n`);
+        console.log(`${ctx.router.formatRoles()}\n`);
         continue;
       }
 
@@ -293,7 +349,7 @@ async function main(): Promise<void> {
           continue;
         }
         try {
-          const updated = router.setRoleProvider(parts[1], parts[2]);
+          const updated = ctx.router.setRoleProvider(parts[1], parts[2]);
           const keyNote = isProviderConfigured(updated.provider)
             ? ''
             : ' (warning: API key not set in .env)';
@@ -308,28 +364,30 @@ async function main(): Promise<void> {
       }
 
       if (input === '/cost') {
-        const ctxTokens = estimateContextTokens(systemPrompt, messages);
-        console.log(`${costTracker.formatSummary(ctxTokens)}\n`);
+        const ctxTokens = estimateContextTokens(ctx.systemPrompt, ctx.messages);
+        console.log(`${ctx.costTracker.formatSummary(ctxTokens)}\n`);
         continue;
       }
 
       if (input === '/compact') {
-        const result = await compactMessages(messages, { readFiles });
+        const result = await compactMessages(ctx.messages, {
+          readFiles: ctx.readFiles,
+        });
         if (result.compacted) {
-          messages.splice(0, messages.length, ...result.messages);
+          ctx.messages.splice(0, ctx.messages.length, ...result.messages);
           console.log(
-            `Compacted ${result.removedCount} older message(s) (~${result.beforeTokens.toLocaleString()} -> ~${result.afterTokens.toLocaleString()} tokens; ${messages.length} messages kept).\n`,
+            `Compacted ${result.removedCount} older message(s) (~${result.beforeTokens.toLocaleString()} -> ~${result.afterTokens.toLocaleString()} tokens; ${ctx.messages.length} messages kept).\n`,
           );
         } else {
           console.log(
-            `Nothing to compact yet (${messages.length} message(s) in history).\n`,
+            `Nothing to compact yet (${ctx.messages.length} message(s) in history).\n`,
           );
         }
         continue;
       }
 
       if (input === '/undo') {
-        const result = await backupManager.undo();
+        const result = await ctx.backupManager.undo();
         if (result.ok) {
           console.log(
             `Restored "${result.restoredPath}" from backup (${result.remaining} backup(s) remaining).\n`,
@@ -340,15 +398,21 @@ async function main(): Promise<void> {
         continue;
       }
 
-      messages.push({ role: 'user', content: input });
-      loopBreaker.reset();
+      ctx.messages.push({ role: 'user', content: input });
+      ctx.loopBreaker.reset();
 
       if (
-        shouldCompact(systemPrompt, messages, costTracker.getContextLimit())
+        shouldCompact(
+          ctx.systemPrompt,
+          ctx.messages,
+          ctx.costTracker.getContextLimit(),
+        )
       ) {
-        const compacted = await compactMessages(messages, { readFiles });
+        const compacted = await compactMessages(ctx.messages, {
+          readFiles: ctx.readFiles,
+        });
         if (compacted.compacted) {
-          messages.splice(0, messages.length, ...compacted.messages);
+          ctx.messages.splice(0, ctx.messages.length, ...compacted.messages);
           console.log(
             `[compact] Auto-compacted ${compacted.removedCount} older message(s) (~${compacted.beforeTokens.toLocaleString()} -> ~${compacted.afterTokens.toLocaleString()} tokens).\n`,
           );
@@ -362,7 +426,7 @@ async function main(): Promise<void> {
         const activeRole = selectRoleForInput(input);
 
         try {
-          const routed = await router.runWithFailover({
+          const routed = await ctx.router.runWithFailover({
             role: activeRole,
             onFailover: (event) => {
               if (event.sameProviderRetry) {
@@ -378,12 +442,12 @@ async function main(): Promise<void> {
             task: async (activeModel) => {
               return generateText({
                 model: activeModel,
-                system: systemPrompt,
-                messages,
+                system: ctx.systemPrompt,
+                messages: ctx.messages,
                 tools,
                 stopWhen: [stepCountIs(MAX_STEPS), () => trippedStatus !== null],
                 onStepFinish: (step) => {
-                  costTracker.recordStep(step.usage, step.toolCalls.length);
+                  ctx.costTracker.recordStep(step.usage, step.toolCalls.length);
                   for (const call of step.toolCalls) {
                     console.log(
                       `  [tool] ${call.toolName}(${formatCompactJson(call.input)})`,
@@ -402,7 +466,7 @@ async function main(): Promise<void> {
                       continue;
                     }
 
-                    const status = loopBreaker.recordResult(
+                    const status = ctx.loopBreaker.recordResult(
                       res.toolName,
                       extractToolError(res.output),
                     );
@@ -416,7 +480,7 @@ async function main(): Promise<void> {
           });
 
           const result = routed.value;
-          messages.push(...result.response.messages);
+          ctx.messages.push(...result.response.messages);
 
           if (trippedStatus !== null) {
             const tripped = trippedStatus as LoopBreakerStatus;
@@ -434,9 +498,9 @@ async function main(): Promise<void> {
               followUp = '';
             }
 
-            loopBreaker.reset();
+            ctx.loopBreaker.reset();
             if (followUp) {
-              messages.push({ role: 'user', content: followUp });
+              ctx.messages.push({ role: 'user', content: followUp });
               continueTurn = true;
             }
           } else if (result.text.trim()) {
@@ -447,13 +511,320 @@ async function main(): Promise<void> {
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           console.error(`\n[error] ${message}\n`);
-          messages.pop();
+          ctx.messages.pop();
         }
       }
     }
   } finally {
     process.off('SIGINT', closeHandler);
     rl.close();
+  }
+}
+
+async function runInkSession(ctx: SessionContext): Promise<void> {
+  const handleSubmit = async (
+    input: string,
+    callbacks: TurnCallbacks,
+  ): Promise<void> => {
+    if (input === '/clear') {
+      ctx.messages.length = 0;
+      ctx.readFiles.clear();
+      ctx.readMeta.clear();
+      ctx.loopBreaker.reset();
+      return;
+    }
+
+    if (input === '/setup') {
+      callbacks.addEntry({
+        kind: 'system',
+        text: 'To re-run the interactive setup wizard, restart with: woopla --plain',
+      });
+      return;
+    }
+
+    if (input === '/models') {
+      callbacks.addEntry({ kind: 'system', text: ctx.router.formatRoles() });
+      return;
+    }
+
+    if (input.startsWith('/model ')) {
+      const parts = input.split(/\s+/);
+      if (parts.length !== 3 || !parts[1] || !parts[2]) {
+        callbacks.addEntry({
+          kind: 'system',
+          text: `Usage: /model <${MODEL_ROLES.join('|')}> <${SUPPORTED_MODELS.join('|')}>`,
+        });
+        return;
+      }
+      try {
+        const updated = ctx.router.setRoleProvider(parts[1], parts[2]);
+        const keyNote = isProviderConfigured(updated.provider)
+          ? ''
+          : ' (warning: API key not set in .env)';
+        callbacks.addEntry({
+          kind: 'system',
+          text: `Updated role "${parts[1].toLowerCase()}" -> ${updated.provider} (${updated.modelId})${keyNote}`,
+        });
+        callbacks.updateStats(buildStats(ctx.router, ctx.costTracker, ctx.mode));
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        callbacks.addEntry({ kind: 'system', text: `[error] ${message}` });
+      }
+      return;
+    }
+
+    if (input === '/cost') {
+      const ctxTokens = estimateContextTokens(ctx.systemPrompt, ctx.messages);
+      callbacks.addEntry({
+        kind: 'system',
+        text: ctx.costTracker.formatSummary(ctxTokens),
+      });
+      return;
+    }
+
+    if (input === '/compact') {
+      const result = await compactMessages(ctx.messages, {
+        readFiles: ctx.readFiles,
+      });
+      if (result.compacted) {
+        ctx.messages.splice(0, ctx.messages.length, ...result.messages);
+        callbacks.addEntry({
+          kind: 'system',
+          text: `Compacted ${result.removedCount} older message(s) (~${result.beforeTokens.toLocaleString()} -> ~${result.afterTokens.toLocaleString()} tokens).`,
+        });
+      } else {
+        callbacks.addEntry({
+          kind: 'system',
+          text: `Nothing to compact yet (${ctx.messages.length} message(s) in history).`,
+        });
+      }
+      return;
+    }
+
+    if (input === '/undo') {
+      const result = await ctx.backupManager.undo();
+      callbacks.addEntry({
+        kind: 'system',
+        text: result.ok
+          ? `Restored "${result.restoredPath}" from backup (${result.remaining} backup(s) remaining).`
+          : result.error,
+      });
+      return;
+    }
+
+    const tools = createAgentTools(ctx.cwd, {
+      mode: ctx.mode,
+      confirm: callbacks.requestApproval,
+      backupManager: ctx.backupManager,
+      readFiles: ctx.readFiles,
+      readMeta: ctx.readMeta,
+    });
+
+    ctx.messages.push({ role: 'user', content: input });
+    ctx.loopBreaker.reset();
+
+    if (
+      shouldCompact(
+        ctx.systemPrompt,
+        ctx.messages,
+        ctx.costTracker.getContextLimit(),
+      )
+    ) {
+      const compacted = await compactMessages(ctx.messages, {
+        readFiles: ctx.readFiles,
+      });
+      if (compacted.compacted) {
+        ctx.messages.splice(0, ctx.messages.length, ...compacted.messages);
+        callbacks.addEntry({
+          kind: 'system',
+          text: `[compact] Auto-compacted ${compacted.removedCount} older message(s).`,
+        });
+      }
+    }
+
+    let trippedStatus: LoopBreakerStatus | null = null;
+    const activeRole = selectRoleForInput(input);
+
+    try {
+      const routed = await ctx.router.runWithFailover({
+        role: activeRole,
+        onFailover: (event) => {
+          callbacks.addEntry({
+            kind: 'system',
+            text: event.sameProviderRetry
+              ? `[Failover] ${event.from} hit 429 rate limit -> retrying (attempt ${event.attempt}/${event.maxAttempts})...`
+              : `[Failover] ${event.from} hit 429 rate limit -> switching to ${event.to}...`,
+          });
+        },
+        task: async (activeModel) => {
+          return generateText({
+            model: activeModel,
+            system: ctx.systemPrompt,
+            messages: ctx.messages,
+            tools,
+            stopWhen: [stepCountIs(MAX_STEPS), () => trippedStatus !== null],
+            onStepFinish: (step) => {
+              ctx.costTracker.recordStep(step.usage, step.toolCalls.length);
+              callbacks.updateStats(
+                buildStats(ctx.router, ctx.costTracker, ctx.mode),
+              );
+
+              for (let i = 0; i < step.toolCalls.length; i += 1) {
+                const call = step.toolCalls[i];
+                const res = step.toolResults[i];
+                if (!call) {
+                  continue;
+                }
+                const record =
+                  res && typeof res.output === 'object' && res.output !== null
+                    ? (res.output as Record<string, unknown>)
+                    : null;
+                const diff = Array.isArray(record?.diff)
+                  ? (record.diff as DiffLine[])
+                  : undefined;
+
+                callbacks.addEntry({
+                  kind: 'tool',
+                  text: formatToolCallLabel(call.toolName, call.input),
+                  detail: res ? formatToolResultSummary(res.output) : undefined,
+                  ok: record?.ok !== false,
+                  denied: record?.denied === true,
+                  diff,
+                });
+
+                if (res && record?.denied !== true) {
+                  const status = ctx.loopBreaker.recordResult(
+                    res.toolName,
+                    extractToolError(res.output),
+                  );
+                  if (status.tripped) {
+                    trippedStatus = status;
+                  }
+                }
+              }
+            },
+          });
+        },
+      });
+
+      const result = routed.value;
+      ctx.messages.push(...result.response.messages);
+
+      if (trippedStatus !== null) {
+        const tripped = trippedStatus as LoopBreakerStatus;
+        callbacks.addEntry({
+          kind: 'system',
+          text: `[loop-breaker] Paused after ${tripped.count} identical consecutive errors from "${tripped.toolName}": ${tripped.error}. Enter guidance to continue.`,
+        });
+        ctx.loopBreaker.reset();
+      } else if (result.text.trim()) {
+        callbacks.addEntry({ kind: 'assistant', text: result.text.trim() });
+      } else {
+        callbacks.addEntry({
+          kind: 'assistant',
+          text: '(No text response returned.)',
+        });
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      callbacks.addEntry({ kind: 'system', text: `[error] ${message}` });
+      ctx.messages.pop();
+    }
+  };
+
+  const instance = render(
+    React.createElement(App, {
+      version: VERSION,
+      cwd: ctx.cwd,
+      initialStats: buildStats(ctx.router, ctx.costTracker, ctx.mode),
+      agentsMdNote: ctx.agentsMdNote,
+      onSubmit: handleSubmit,
+    }),
+  );
+
+  await instance.waitUntilExit();
+}
+
+async function main(): Promise<void> {
+  const options = parseArgs(process.argv.slice(2));
+
+  if (options.help) {
+    printHelp();
+    return;
+  }
+
+  if (options.version) {
+    console.log(VERSION);
+    return;
+  }
+
+  const isInteractiveTty = Boolean(stdin.isTTY && stdout.isTTY);
+  let savedConfig = await loadConfig();
+
+  // First-run setup wizard when running interactively without ~/.woopla/config.json
+  if (isInteractiveTty && !options.plain && !(await configExists())) {
+    const wizardRl = createInterface({ input: stdin, output: stdout });
+    try {
+      savedConfig = await runSetupWizard({ rl: wizardRl });
+    } finally {
+      wizardRl.close();
+    }
+  }
+
+  const resolvedModelChoice =
+    options.modelChoice ??
+    process.env.WOOPLA_MODEL ??
+    savedConfig?.defaultProvider ??
+    'gemini';
+
+  const resolvedMode = normalizeExecutionMode(
+    options.modeRaw ??
+      process.env.WOOPLA_MODE ??
+      savedConfig?.defaultMode ??
+      'ask',
+  );
+
+  const modelInfo = resolveModelInfo(resolvedModelChoice);
+  // Fail fast if the initial CLI model is missing its required API key.
+  getModel(resolvedModelChoice);
+
+  const roleOverrides: Partial<Record<(typeof MODEL_ROLES)[number], ModelChoice>> =
+    options.modelChoice ? {} : (savedConfig?.roles ?? {});
+  const router = new ModelRouter(
+    modelInfo.provider,
+    roleOverrides,
+    savedConfig?.fallbackChain,
+  );
+
+  const cwd = process.cwd();
+  const repoAgents = await loadRepoAgentsMd(cwd);
+  // Locked once at startup so static sections stay cache-friendly across turns.
+  const systemPrompt = buildSystemPrompt(
+    repoAgents.found ? repoAgents.content : undefined,
+  );
+  const agentsMdNote = repoAgents.found
+    ? `Loaded ${repoAgents.path} (${repoAgents.content.length} chars${repoAgents.truncated ? ', truncated' : ''}) into static system prompt.`
+    : undefined;
+
+  const ctx: SessionContext = {
+    cwd,
+    mode: resolvedMode,
+    systemPrompt,
+    agentsMdNote,
+    router,
+    costTracker: new CostTracker(modelInfo.provider, modelInfo.modelId),
+    backupManager: new BackupManager(cwd),
+    loopBreaker: new LoopBreaker(LOOP_BREAKER_THRESHOLD),
+    readFiles: new Set<string>(),
+    readMeta: new Map<string, FileReadMeta>(),
+    messages: [],
+    savedConfig,
+  };
+
+  if (options.plain || !isInteractiveTty) {
+    await runPlainSession(ctx);
+  } else {
+    await runInkSession(ctx);
   }
 }
 

@@ -15,6 +15,7 @@ import {
   resolveSafePath,
   type ExecutionMode,
 } from './safety.js';
+import { buildDiffLines, type DiffLine } from './ui/diff.js';
 
 export const MAX_READ_CHARS = 15_000;
 export const COMMAND_TIMEOUT_MS = 60_000;
@@ -34,6 +35,7 @@ export interface ApprovalRequest {
   toolName: 'edit_file' | 'run_command';
   target: string;
   preview: string;
+  diff?: DiffLine[];
 }
 
 export interface AgentToolOptions {
@@ -490,6 +492,8 @@ export function createAgentTools(
             return { ok: false as const, error: matchResult.error };
           }
 
+          const diff = buildDiffLines(search, replace);
+
           if (mode === 'ask') {
             const tierLabel =
               matchResult.tier === 'exact' ? 'exact' : 'fuzzy whitespace';
@@ -497,6 +501,7 @@ export function createAgentTools(
               toolName: 'edit_file',
               target: safe.relativePath,
               preview: `[${tierLabel} @ line ${matchResult.lineNumber}] replace "${truncatePreview(search)}" -> "${truncatePreview(replace)}"`,
+              diff,
             });
             if (!approved) {
               return {
@@ -521,6 +526,7 @@ export function createAgentTools(
             tier: matchResult.tier,
             lineNumber: matchResult.lineNumber,
             backupId: backup.id,
+            diff,
             message: `Updated "${safe.relativePath}" via ${matchResult.tier} match at line ${matchResult.lineNumber} (backup saved).`,
           };
         } catch (err) {

@@ -32,8 +32,12 @@ woopla-studio/
 │   ├── cost.ts         # Token/cost tracker & context limits (Phase 4)
 │   ├── context.ts      # AGENTS.md loader, static prompt, compaction (Phase 4)
 │   ├── router.ts       # Role-based routing & 429 rate-limit failover (Phase 5)
-│   ├── tools.ts        # 5 Zod-typed agent tools (Phase 1–3)
-│   └── index.ts        # CLI entrypoint & readline loop (Phase 1–5)
+│   ├── config.ts       # Local ~/.woopla/config.json & setup wizard (Phase 6)
+│   ├── tools.ts        # 5 Zod-typed agent tools (Phase 1–3, diff preview Phase 6)
+│   ├── ui/             # Ink + React terminal UI (Phase 6)
+│   │   ├── diff.ts     # Compact inline diff line builder
+│   │   └── App.tsx     # Minimal Ink UI with header, tool rows & approvals
+│   └── index.ts        # CLI entrypoint (Ink TUI + --plain readline fallback)
 └── test-repo/          # Safe JS calculator sandbox with 2 intentional bugs & failing test.js
 ```
 
@@ -52,8 +56,8 @@ woopla-studio/
 - **Phase 2 — Safety & Undo:** Permission modes (`read-only`, `ask`, `auto`), hidden backups & `/undo`, blocklist, path lock, loop breaker. *(Done — verified & pushed)*
 - **Phase 3 — Multi-Model Resilience:** 3-tier fuzzy `edit_file`, read-before-edit guard, shell output truncation, `search_code` tool. *(Done — verified & pushed)*
 - **Phase 4 — Memory, Context & Cost:** Auto-load `AGENTS.md`, cache-friendly static prompt layout, token/cost tracking, auto-compaction. *(Done — verified & pushed)*
-- **Phase 5 — Differentiators:** Role-based model routing (`planner`, `explorer`, `coder`, `summarizer`), `429` rate-limit failover. *(Done — awaiting approval)*
-- **Phase 6 — Polish & Productization:** Ink TUI, first-run wizard (`~/.woopla/config.json`), npm packaging (`woopla-studio`). *(Not started)*
+- **Phase 5 — Differentiators:** Role-based model routing (`planner`, `explorer`, `coder`, `summarizer`), `429` rate-limit failover. *(Done — verified & pushed)*
+- **Phase 6 — Polish & Productization:** Ink TUI, first-run wizard (`~/.woopla/config.json`), npm packaging (`woopla-studio`). *(Done — v1.0.0 ready)*
 
 ## Commands
 - `npm run typecheck` (`npx tsc --noEmit`) — Strict TypeScript check with no emit.
@@ -85,3 +89,9 @@ woopla-studio/
 ## Phase 5 Module Notes
 - `src/router.ts`: Exports `ModelRouter`, `MODEL_ROLES` (`planner`, `explorer`, `coder`, `summarizer`), `isRateLimitError`, `isProviderConfigured`, `selectRoleForInput`, and `DEFAULT_FALLBACK_CHAIN`. Supports env overrides (`WOOPLA_<ROLE>_MODEL`, `WOOPLA_FALLBACK_CHAIN`), mid-session role swapping, and capped `429` failover across configured providers.
 - `src/index.ts`: Adds `/models`, `/model <role> <provider>`, and wraps `generateText` in `router.runWithFailover(...)` with live `[Failover]` logging while preserving conversation history and tool state.
+
+## Phase 6 Module Notes
+- `src/config.ts`: Exports `wooplaConfigSchema`, `getConfigPath`, `configExists`, `loadConfig`, `saveConfig`, and `runSetupWizard` storing local user preferences at `~/.woopla/config.json`.
+- `src/ui/diff.ts`: Exports `buildDiffLines` generating compact unified-style `context` / `removed` / `added` lines for `edit_file` inline colored diffs.
+- `src/ui/App.tsx`: Ink + React terminal UI with compact status header (model, mode, live token/cost), styled message feed, collapsible tool-call indicators (`Ctrl+O`), green/red inline diffs, and single-keypress `y/n` approval prompts.
+- `src/index.ts`: Bumped to `1.0.0`, loads `~/.woopla/config.json` defaults, runs first-run setup wizard when missing, adds `/setup` and `--plain` (plus automatic non-TTY fallback), and accepts optional positional provider shorthand (`woopla --plain gemini`).
