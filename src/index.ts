@@ -3,6 +3,14 @@ import 'dotenv/config';
 import { stdin, stdout } from 'node:process';
 import { createInterface } from 'node:readline/promises';
 import { generateText, stepCountIs, type ModelMessage } from 'ai';
+import {
+  buildSystemPrompt,
+  compactMessages,
+  estimateContextTokens,
+  loadRepoAgentsMd,
+  shouldCompact,
+} from './context.js';
+import { CostTracker } from './cost.js';
 import { getModel, resolveModelInfo, SUPPORTED_MODELS } from './model.js';
 import {
   BackupManager,
@@ -21,13 +29,6 @@ import {
 
 const MAX_STEPS = 15;
 const VERSION = '0.1.0';
-
-const SYSTEM_PROMPT = [
-  'You are Woopla Studio, a local-first AI coding agent running inside the user workspace.',
-  'Use the provided tools (list_files, read_file, search_code, edit_file, run_command) to inspect files, search code, make minimal targeted edits, and verify your changes.',
-  'Always read a file with read_file before editing it with edit_file. After making edits, run relevant tests or checks when appropriate and summarize what changed.',
-  'Respect workspace safety rules: sensitive files (.env, .ssh/, .git/config, *.pem, id_rsa) and paths outside the workspace are strictly blocked.',
-].join('\n');
 
 interface CliOptions {
   modelChoice: string;
@@ -99,6 +100,8 @@ Options:
 
 In-session commands:
   /undo                   Restore the last edited file from .agent-backup/
+  /cost                   Show session token usage, estimated cost, and tool calls
+  /compact                Summarize older turns to free context window
   /clear                  Clear conversation history
   /exit, exit, quit       Exit Woopla Studio`);
 }
@@ -187,6 +190,12 @@ async function main(): Promise<void> {
   const modelInfo = resolveModelInfo(options.modelChoice);
   const model = getModel(options.modelChoice);
   const cwd = process.cwd();
+  const repoAgents = await loadRepoAgentsMd(cwd);
+  // Locked once at startup so static sections stay cache-friendly across turns.
+  const systemPrompt = buildSystemPrompt(
+    repoAgents.found ? repoAgents.content : undefined,
+  );
+  const costTracker = new CostTracker(modelInfo.provider, modelInfo.modelId);
   const backupManager = new BackupManager(cwd);
   const loopBreaker = new LoopBreaker(LOOP_BREAKER_THRESHOLD);
   const readFiles = new Set<string>();
@@ -224,8 +233,13 @@ async function main(): Promise<void> {
   console.log(
     `Woopla Studio v${VERSION} | model: ${modelInfo.provider} (${modelInfo.modelId}) | mode: ${options.mode} | cwd: ${cwd}`,
   );
+  if (repoAgents.found) {
+    console.log(
+      `Loaded ${repoAgents.path} (${repoAgents.content.length} chars${repoAgents.truncated ? ', truncated' : ''}) into static system prompt.`,
+    );
+  }
   console.log(
-    'Type your task, "/undo" to revert last edit, "/clear" to reset context, or "exit" to quit.\n',
+    'Commands: "/undo", "/cost", "/compact", "/clear", or "exit" to quit.\n',
   );
 
   try {
@@ -255,6 +269,27 @@ async function main(): Promise<void> {
         continue;
       }
 
+      if (input === '/cost') {
+        const ctxTokens = estimateContextTokens(systemPrompt, messages);
+        console.log(`${costTracker.formatSummary(ctxTokens)}\n`);
+        continue;
+      }
+
+      if (input === '/compact') {
+        const result = await compactMessages(messages, { readFiles });
+        if (result.compacted) {
+          messages.splice(0, messages.length, ...result.messages);
+          console.log(
+            `Compacted ${result.removedCount} older message(s) (~${result.beforeTokens.toLocaleString()} -> ~${result.afterTokens.toLocaleString()} tokens; ${messages.length} messages kept).\n`,
+          );
+        } else {
+          console.log(
+            `Nothing to compact yet (${messages.length} message(s) in history).\n`,
+          );
+        }
+        continue;
+      }
+
       if (input === '/undo') {
         const result = await backupManager.undo();
         if (result.ok) {
@@ -270,6 +305,18 @@ async function main(): Promise<void> {
       messages.push({ role: 'user', content: input });
       loopBreaker.reset();
 
+      if (
+        shouldCompact(systemPrompt, messages, costTracker.getContextLimit())
+      ) {
+        const compacted = await compactMessages(messages, { readFiles });
+        if (compacted.compacted) {
+          messages.splice(0, messages.length, ...compacted.messages);
+          console.log(
+            `[compact] Auto-compacted ${compacted.removedCount} older message(s) (~${compacted.beforeTokens.toLocaleString()} -> ~${compacted.afterTokens.toLocaleString()} tokens).\n`,
+          );
+        }
+      }
+
       let continueTurn = true;
       while (continueTurn) {
         continueTurn = false;
@@ -278,11 +325,12 @@ async function main(): Promise<void> {
         try {
           const result = await generateText({
             model,
-            system: SYSTEM_PROMPT,
+            system: systemPrompt,
             messages,
             tools,
             stopWhen: [stepCountIs(MAX_STEPS), () => trippedStatus !== null],
             onStepFinish: (step) => {
+              costTracker.recordStep(step.usage, step.toolCalls.length);
               for (const call of step.toolCalls) {
                 console.log(
                   `  [tool] ${call.toolName}(${formatCompactJson(call.input)})`,
