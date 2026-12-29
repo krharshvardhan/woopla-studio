@@ -23,7 +23,7 @@ const DEFAULT_MODEL_IDS: Record<ModelChoice, string> = {
   gemini: 'gemini-2.5-flash',
   claude: 'claude-sonnet-4-20250514',
   gpt: 'gpt-4o-mini',
-  openrouter: 'meta-llama/llama-3.3-70b-instruct:free',
+  openrouter: 'openrouter/free',
   groq: 'llama-3.3-70b-versatile',
   ollama: 'qwen2.5-coder:7b',
 };

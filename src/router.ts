@@ -265,7 +265,7 @@ export class ModelRouter {
     return chain;
   }
 
-  formatRoles(): string {
+  formatRoles(ollamaModels: readonly string[] = []): string {
     const lines = ['Role-Based Model Routing:'];
     for (const role of MODEL_ROLES) {
       const provider = this.roles[role];
@@ -276,6 +276,28 @@ export class ModelRouter {
         `  ${paddedRole} -> ${info.provider} (${info.modelId}) [${status}] — ${ROLE_DESCRIPTIONS[role]}`,
       );
     }
+
+    lines.push('');
+    lines.push('Recommended Zero-Cost Defaults:');
+    const orStatus = isProviderConfigured('openrouter')
+      ? 'connected'
+      : 'run /setup to sign in via OAuth PKCE';
+    lines.push(`  openrouter  -> openrouter/free [:free dynamic] (${orStatus})`);
+    if (ollamaModels.length > 0) {
+      for (const name of ollamaModels) {
+        lines.push(`  ollama      -> ${name} [LOCAL - FREE]`);
+      }
+    } else {
+      lines.push(
+        `  ollama      -> ${resolveModelInfo('ollama').modelId} [LOCAL - FREE] (not currently detected)`,
+      );
+    }
+
+    const byokExtras: readonly ModelChoice[] = ['gemini', 'groq', 'claude', 'gpt'];
+    const byokLine = byokExtras
+      .map((p) => `${p}${isProviderConfigured(p) ? ' (key set)' : ''}`)
+      .join(', ');
+    lines.push(`Optional BYOK extras: ${byokLine}`);
 
     const activeChain = this.getFallbackChain(this.roles.coder);
     lines.push(`Fallback chain (from coder): ${activeChain.join(' -> ')}`);

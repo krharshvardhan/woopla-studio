@@ -6,11 +6,13 @@ import { generateText, stepCountIs, type ModelMessage } from 'ai';
 import { render } from 'ink';
 import React from 'react';
 import {
+  applyConfigToEnv,
   configExists,
   loadConfig,
   runSetupWizard,
   type WooplaConfig,
 } from './config.js';
+import { detectOllamaModels } from './onboarding.js';
 import {
   buildSystemPrompt,
   compactMessages,
@@ -336,7 +338,8 @@ async function runPlainSession(ctx: SessionContext): Promise<void> {
       }
 
       if (input === '/models') {
-        console.log(`${ctx.router.formatRoles()}\n`);
+        const ollama = await detectOllamaModels();
+        console.log(`${ctx.router.formatRoles(ollama.models)}\n`);
         continue;
       }
 
@@ -543,7 +546,11 @@ async function runInkSession(ctx: SessionContext): Promise<void> {
     }
 
     if (input === '/models') {
-      callbacks.addEntry({ kind: 'system', text: ctx.router.formatRoles() });
+      const ollama = await detectOllamaModels();
+      callbacks.addEntry({
+        kind: 'system',
+        text: ctx.router.formatRoles(ollama.models),
+      });
       return;
     }
 
@@ -760,12 +767,14 @@ async function main(): Promise<void> {
 
   const isInteractiveTty = Boolean(stdin.isTTY && stdout.isTTY);
   let savedConfig = await loadConfig();
+  applyConfigToEnv(savedConfig);
 
   // First-run setup wizard when running interactively without ~/.woopla/config.json
   if (isInteractiveTty && !options.plain && !(await configExists())) {
     const wizardRl = createInterface({ input: stdin, output: stdout });
     try {
       savedConfig = await runSetupWizard({ rl: wizardRl });
+      applyConfigToEnv(savedConfig);
     } finally {
       wizardRl.close();
     }
@@ -775,7 +784,7 @@ async function main(): Promise<void> {
     options.modelChoice ??
     process.env.WOOPLA_MODEL ??
     savedConfig?.defaultProvider ??
-    'gemini';
+    'openrouter';
 
   const resolvedMode = normalizeExecutionMode(
     options.modeRaw ??
