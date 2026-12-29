@@ -31,8 +31,9 @@ woopla-studio/
 │   ├── resilience.ts   # 3-tier fuzzy edit matcher, shell cap, glob filter (Phase 3)
 │   ├── cost.ts         # Token/cost tracker & context limits (Phase 4)
 │   ├── context.ts      # AGENTS.md loader, static prompt, compaction (Phase 4)
+│   ├── router.ts       # Role-based routing & 429 rate-limit failover (Phase 5)
 │   ├── tools.ts        # 5 Zod-typed agent tools (Phase 1–3)
-│   └── index.ts        # CLI entrypoint & readline loop (Phase 1–4)
+│   └── index.ts        # CLI entrypoint & readline loop (Phase 1–5)
 └── test-repo/          # Safe JS calculator sandbox with 2 intentional bugs & failing test.js
 ```
 
@@ -50,8 +51,8 @@ woopla-studio/
 - **Phase 1 — Core Engine:** `src/model.ts`, `src/tools.ts`, `src/index.ts`. *(Done — verified & pushed)*
 - **Phase 2 — Safety & Undo:** Permission modes (`read-only`, `ask`, `auto`), hidden backups & `/undo`, blocklist, path lock, loop breaker. *(Done — verified & pushed)*
 - **Phase 3 — Multi-Model Resilience:** 3-tier fuzzy `edit_file`, read-before-edit guard, shell output truncation, `search_code` tool. *(Done — verified & pushed)*
-- **Phase 4 — Memory, Context & Cost:** Auto-load `AGENTS.md`, cache-friendly static prompt layout, token/cost tracking, auto-compaction. *(Done — awaiting approval)*
-- **Phase 5 — Differentiators:** Role-based model routing (`planner`, `explorer`, `coder`, `summarizer`), `429` rate-limit failover. *(Not started)*
+- **Phase 4 — Memory, Context & Cost:** Auto-load `AGENTS.md`, cache-friendly static prompt layout, token/cost tracking, auto-compaction. *(Done — verified & pushed)*
+- **Phase 5 — Differentiators:** Role-based model routing (`planner`, `explorer`, `coder`, `summarizer`), `429` rate-limit failover. *(Done — awaiting approval)*
 - **Phase 6 — Polish & Productization:** Ink TUI, first-run wizard (`~/.woopla/config.json`), npm packaging (`woopla-studio`). *(Not started)*
 
 ## Commands
@@ -80,3 +81,7 @@ woopla-studio/
 - `src/cost.ts`: Exports `CostTracker`, `getModelPricing`, `getContextLimit`, `DEFAULT_CONTEXT_LIMIT` (`128_000`), and `DEFAULT_OLLAMA_CONTEXT_LIMIT` (`32_000`). Tracks AI SDK v7 `inputTokens`/`outputTokens` (with legacy fallback), reports `$0.0000` for free-tier/local providers, and formats `/cost` summaries.
 - `src/context.ts`: Exports `loadRepoAgentsMd` (safe `AGENTS.md` loader capped at `15_000` chars), `buildSystemPrompt` (locks static core + tool + safety + `AGENTS.md` sections at the top for prompt caching), `estimateContextTokens`, `shouldCompact` (75% threshold), and `compactMessages` (structured summary + recent 4–6 intact messages, tool-role boundary safe).
 - `src/index.ts`: Loads repo `AGENTS.md` once at startup, tracks step usage via `CostTracker`, adds `/cost` and `/compact`, and triggers auto-compaction at 75% estimated context usage.
+
+## Phase 5 Module Notes
+- `src/router.ts`: Exports `ModelRouter`, `MODEL_ROLES` (`planner`, `explorer`, `coder`, `summarizer`), `isRateLimitError`, `isProviderConfigured`, `selectRoleForInput`, and `DEFAULT_FALLBACK_CHAIN`. Supports env overrides (`WOOPLA_<ROLE>_MODEL`, `WOOPLA_FALLBACK_CHAIN`), mid-session role swapping, and capped `429` failover across configured providers.
+- `src/index.ts`: Adds `/models`, `/model <role> <provider>`, and wraps `generateText` in `router.runWithFailover(...)` with live `[Failover]` logging while preserving conversation history and tool state.

@@ -13,6 +13,12 @@ import {
 import { CostTracker } from './cost.js';
 import { getModel, resolveModelInfo, SUPPORTED_MODELS } from './model.js';
 import {
+  isProviderConfigured,
+  MODEL_ROLES,
+  ModelRouter,
+  selectRoleForInput,
+} from './router.js';
+import {
   BackupManager,
   EXECUTION_MODES,
   LOOP_BREAKER_THRESHOLD,
@@ -99,6 +105,8 @@ Options:
   -h, --help              Show this help message
 
 In-session commands:
+  /models                 Show role-based model routing & fallback chain
+  /model <role> <prov>    Swap a role's provider mid-session (${MODEL_ROLES.join(' | ')})
   /undo                   Restore the last edited file from .agent-backup/
   /cost                   Show session token usage, estimated cost, and tool calls
   /compact                Summarize older turns to free context window
@@ -188,7 +196,9 @@ async function main(): Promise<void> {
   }
 
   const modelInfo = resolveModelInfo(options.modelChoice);
-  const model = getModel(options.modelChoice);
+  // Fail fast if the initial CLI model is missing its required API key.
+  getModel(options.modelChoice);
+  const router = new ModelRouter(modelInfo.provider);
   const cwd = process.cwd();
   const repoAgents = await loadRepoAgentsMd(cwd);
   // Locked once at startup so static sections stay cache-friendly across turns.
@@ -239,7 +249,7 @@ async function main(): Promise<void> {
     );
   }
   console.log(
-    'Commands: "/undo", "/cost", "/compact", "/clear", or "exit" to quit.\n',
+    'Commands: "/models", "/model <role> <provider>", "/undo", "/cost", "/compact", "/clear", or "exit".\n',
   );
 
   try {
@@ -266,6 +276,34 @@ async function main(): Promise<void> {
         readMeta.clear();
         loopBreaker.reset();
         console.log('Conversation cleared.\n');
+        continue;
+      }
+
+      if (input === '/models') {
+        console.log(`${router.formatRoles()}\n`);
+        continue;
+      }
+
+      if (input.startsWith('/model ')) {
+        const parts = input.split(/\s+/);
+        if (parts.length !== 3 || !parts[1] || !parts[2]) {
+          console.log(
+            `Usage: /model <${MODEL_ROLES.join('|')}> <${SUPPORTED_MODELS.join('|')}>\n`,
+          );
+          continue;
+        }
+        try {
+          const updated = router.setRoleProvider(parts[1], parts[2]);
+          const keyNote = isProviderConfigured(updated.provider)
+            ? ''
+            : ' (warning: API key not set in .env)';
+          console.log(
+            `Updated role "${parts[1].toLowerCase()}" -> ${updated.provider} (${updated.modelId})${keyNote}\n`,
+          );
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          console.error(`[error] ${message}\n`);
+        }
         continue;
       }
 
@@ -321,45 +359,63 @@ async function main(): Promise<void> {
       while (continueTurn) {
         continueTurn = false;
         let trippedStatus: LoopBreakerStatus | null = null;
+        const activeRole = selectRoleForInput(input);
 
         try {
-          const result = await generateText({
-            model,
-            system: systemPrompt,
-            messages,
-            tools,
-            stopWhen: [stepCountIs(MAX_STEPS), () => trippedStatus !== null],
-            onStepFinish: (step) => {
-              costTracker.recordStep(step.usage, step.toolCalls.length);
-              for (const call of step.toolCalls) {
-                console.log(
-                  `  [tool] ${call.toolName}(${formatCompactJson(call.input)})`,
+          const routed = await router.runWithFailover({
+            role: activeRole,
+            onFailover: (event) => {
+              if (event.sameProviderRetry) {
+                console.warn(
+                  `[Failover] ${event.from} hit 429 rate limit -> retrying ${event.from} (attempt ${event.attempt}/${event.maxAttempts})...`,
+                );
+              } else {
+                console.warn(
+                  `[Failover] ${event.from} hit 429 rate limit -> switching to ${event.to}...`,
                 );
               }
-              for (const res of step.toolResults) {
-                console.log(
-                  `  [result] ${res.toolName} -> ${formatToolResultSummary(res.output)}`,
-                );
+            },
+            task: async (activeModel) => {
+              return generateText({
+                model: activeModel,
+                system: systemPrompt,
+                messages,
+                tools,
+                stopWhen: [stepCountIs(MAX_STEPS), () => trippedStatus !== null],
+                onStepFinish: (step) => {
+                  costTracker.recordStep(step.usage, step.toolCalls.length);
+                  for (const call of step.toolCalls) {
+                    console.log(
+                      `  [tool] ${call.toolName}(${formatCompactJson(call.input)})`,
+                    );
+                  }
+                  for (const res of step.toolResults) {
+                    console.log(
+                      `  [result] ${res.toolName} -> ${formatToolResultSummary(res.output)}`,
+                    );
 
-                const record =
-                  typeof res.output === 'object' && res.output !== null
-                    ? (res.output as Record<string, unknown>)
-                    : null;
-                if (record?.denied === true) {
-                  continue;
-                }
+                    const record =
+                      typeof res.output === 'object' && res.output !== null
+                        ? (res.output as Record<string, unknown>)
+                        : null;
+                    if (record?.denied === true) {
+                      continue;
+                    }
 
-                const status = loopBreaker.recordResult(
-                  res.toolName,
-                  extractToolError(res.output),
-                );
-                if (status.tripped) {
-                  trippedStatus = status;
-                }
-              }
+                    const status = loopBreaker.recordResult(
+                      res.toolName,
+                      extractToolError(res.output),
+                    );
+                    if (status.tripped) {
+                      trippedStatus = status;
+                    }
+                  }
+                },
+              });
             },
           });
 
+          const result = routed.value;
           messages.push(...result.response.messages);
 
           if (trippedStatus !== null) {
