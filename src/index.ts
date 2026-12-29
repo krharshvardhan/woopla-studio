@@ -13,15 +13,19 @@ import {
   type ExecutionMode,
   type LoopBreakerStatus,
 } from './safety.js';
-import { createAgentTools, type ApprovalRequest } from './tools.js';
+import {
+  createAgentTools,
+  type ApprovalRequest,
+  type FileReadMeta,
+} from './tools.js';
 
 const MAX_STEPS = 15;
 const VERSION = '0.1.0';
 
 const SYSTEM_PROMPT = [
   'You are Woopla Studio, a local-first AI coding agent running inside the user workspace.',
-  'Use the provided tools (list_files, read_file, edit_file, run_command) to inspect files, make minimal targeted edits, and verify your changes.',
-  'Always read a file before editing it. After making edits, run relevant tests or checks when appropriate and summarize what changed.',
+  'Use the provided tools (list_files, read_file, search_code, edit_file, run_command) to inspect files, search code, make minimal targeted edits, and verify your changes.',
+  'Always read a file with read_file before editing it with edit_file. After making edits, run relevant tests or checks when appropriate and summarize what changed.',
   'Respect workspace safety rules: sensitive files (.env, .ssh/, .git/config, *.pem, id_rsa) and paths outside the workspace are strictly blocked.',
 ].join('\n');
 
@@ -148,6 +152,10 @@ function formatToolResultSummary(output: unknown): string {
     return record.message;
   }
 
+  if (Array.isArray(record.matches)) {
+    return `${record.matches.length} match${record.matches.length === 1 ? '' : 'es'}${record.truncated ? ' (capped)' : ''}`;
+  }
+
   if (typeof record.count === 'number') {
     return `${record.count} entries`;
   }
@@ -157,7 +165,7 @@ function formatToolResultSummary(output: unknown): string {
   }
 
   if (typeof record.exitCode === 'number') {
-    return `exit ${record.exitCode}`;
+    return `exit ${record.exitCode}${record.truncated ? ' (output truncated)' : ''}`;
   }
 
   return 'ok';
@@ -181,6 +189,8 @@ async function main(): Promise<void> {
   const cwd = process.cwd();
   const backupManager = new BackupManager(cwd);
   const loopBreaker = new LoopBreaker(LOOP_BREAKER_THRESHOLD);
+  const readFiles = new Set<string>();
+  const readMeta = new Map<string, FileReadMeta>();
   const messages: ModelMessage[] = [];
 
   const rl = createInterface({ input: stdin, output: stdout });
@@ -207,6 +217,8 @@ async function main(): Promise<void> {
     mode: options.mode,
     confirm: confirmAction,
     backupManager,
+    readFiles,
+    readMeta,
   });
 
   console.log(
@@ -236,6 +248,8 @@ async function main(): Promise<void> {
 
       if (input === '/clear') {
         messages.length = 0;
+        readFiles.clear();
+        readMeta.clear();
         loopBreaker.reset();
         console.log('Conversation cleared.\n');
         continue;

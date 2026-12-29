@@ -1,8 +1,13 @@
 import { exec } from 'node:child_process';
-import { readdir, readFile, writeFile } from 'node:fs/promises';
+import { readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { tool } from 'ai';
 import { z } from 'zod';
+import {
+  applyFuzzyEdit,
+  matchFilePattern,
+  truncateShellOutput,
+} from './resilience.js';
 import {
   BACKUP_DIR_NAME,
   BackupManager,
@@ -13,8 +18,17 @@ import {
 
 export const MAX_READ_CHARS = 15_000;
 export const COMMAND_TIMEOUT_MS = 60_000;
+export const MAX_SEARCH_MATCHES = 50;
+const MAX_SEARCH_FILE_BYTES = 1_000_000;
+const MAX_SNIPPET_CHARS = 200;
 const COMMAND_MAX_BUFFER = 5 * 1024 * 1024;
 const IGNORED_DIRS = new Set(['node_modules', '.git', 'dist', BACKUP_DIR_NAME]);
+
+export interface FileReadMeta {
+  mtimeMs: number;
+  size: number;
+  updatedAt: number;
+}
 
 export interface ApprovalRequest {
   toolName: 'edit_file' | 'run_command';
@@ -26,6 +40,8 @@ export interface AgentToolOptions {
   mode?: ExecutionMode;
   confirm?: (request: ApprovalRequest) => Promise<boolean>;
   backupManager?: BackupManager;
+  readFiles?: Set<string>;
+  readMeta?: Map<string, FileReadMeta>;
 }
 
 async function collectFiles(
@@ -61,12 +77,118 @@ async function collectFiles(
   }
 }
 
+function isProbablyBinary(buffer: Buffer): boolean {
+  const sampleLength = Math.min(buffer.length, 8_192);
+  for (let i = 0; i < sampleLength; i += 1) {
+    if (buffer[i] === 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function formatSnippet(line: string): string {
+  const trimmed = line.trim();
+  if (trimmed.length <= MAX_SNIPPET_CHARS) {
+    return trimmed;
+  }
+  return `${trimmed.slice(0, MAX_SNIPPET_CHARS)}…`;
+}
+
+interface SearchState {
+  matches: string[];
+  truncated: boolean;
+}
+
+async function searchDirectory(
+  rootDir: string,
+  currentDir: string,
+  lowerQuery: string,
+  filePattern: string | undefined,
+  state: SearchState,
+): Promise<void> {
+  if (state.truncated) {
+    return;
+  }
+
+  const entries = await readdir(currentDir, { withFileTypes: true });
+  entries.sort((a, b) => a.name.localeCompare(b.name));
+
+  for (const entry of entries) {
+    if (state.truncated) {
+      return;
+    }
+
+    const fullPath = path.join(currentDir, entry.name);
+    const relativePath = path.relative(rootDir, fullPath).replaceAll('\\', '/');
+
+    if (entry.isDirectory()) {
+      if (IGNORED_DIRS.has(entry.name)) {
+        continue;
+      }
+      if (checkSensitivePath(relativePath).blocked) {
+        continue;
+      }
+      await searchDirectory(rootDir, fullPath, lowerQuery, filePattern, state);
+      continue;
+    }
+
+    if (checkSensitivePath(relativePath).blocked) {
+      continue;
+    }
+    if (filePattern && !matchFilePattern(relativePath, filePattern)) {
+      continue;
+    }
+
+    const safe = await resolveSafePath(rootDir, relativePath);
+    if (!safe.ok) {
+      continue;
+    }
+
+    let fileStats;
+    try {
+      fileStats = await stat(safe.resolved);
+    } catch {
+      continue;
+    }
+    if (!fileStats.isFile() || fileStats.size > MAX_SEARCH_FILE_BYTES) {
+      continue;
+    }
+
+    let buffer: Buffer;
+    try {
+      buffer = await readFile(safe.resolved);
+    } catch {
+      continue;
+    }
+    if (isProbablyBinary(buffer)) {
+      continue;
+    }
+
+    const content = buffer.toString('utf8');
+    const lines = content.split(/\r?\n/);
+
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i] ?? '';
+      if (!line.toLowerCase().includes(lowerQuery)) {
+        continue;
+      }
+      if (state.matches.length >= MAX_SEARCH_MATCHES) {
+        state.truncated = true;
+        return;
+      }
+      state.matches.push(`${relativePath}:${i + 1}: ${formatSnippet(line)}`);
+    }
+  }
+}
+
 interface ExecResult {
   ok: boolean;
   exitCode: number | null;
   stdout: string;
   stderr: string;
   timedOut: boolean;
+  truncated: boolean;
 }
 
 function executeShellCommand(command: string, cwd: string): Promise<ExecResult> {
@@ -84,8 +206,22 @@ function executeShellCommand(command: string, cwd: string): Promise<ExecResult> 
         },
       },
       (error, stdout, stderr) => {
+        const rawStderr = error ? stderr || error.message : stderr;
+        const cappedStdout = truncateShellOutput(stdout);
+        const cappedStderr = truncateShellOutput(rawStderr);
+        const truncated =
+          cappedStdout.length !== stdout.length ||
+          cappedStderr.length !== rawStderr.length;
+
         if (!error) {
-          resolve({ ok: true, exitCode: 0, stdout, stderr, timedOut: false });
+          resolve({
+            ok: true,
+            exitCode: 0,
+            stdout: cappedStdout,
+            stderr: cappedStderr,
+            timedOut: false,
+            truncated,
+          });
           return;
         }
 
@@ -94,9 +230,10 @@ function executeShellCommand(command: string, cwd: string): Promise<ExecResult> 
         resolve({
           ok: false,
           exitCode,
-          stdout,
-          stderr: stderr || error.message,
+          stdout: cappedStdout,
+          stderr: cappedStderr,
           timedOut,
+          truncated,
         });
       },
     );
@@ -116,8 +253,9 @@ function truncatePreview(text: string, maxLen = 120): string {
 }
 
 /**
- * Builds the 4 orthogonal agent tools bound to `cwd` with Phase 2 safety guards:
- * execution modes, hard blocklist, path-traversal lock, and backup snapshots.
+ * Builds the 5 orthogonal agent tools bound to `cwd` with Phase 2 safety guards
+ * and Phase 3 multi-model resilience (3-tier fuzzy edit, read-before-edit guard,
+ * head/tail shell truncation, and fast `search_code`).
  */
 export function createAgentTools(
   cwd: string = process.cwd(),
@@ -125,6 +263,29 @@ export function createAgentTools(
 ) {
   const mode: ExecutionMode = options.mode ?? 'ask';
   const backupManager = options.backupManager ?? new BackupManager(cwd);
+  const readFiles = options.readFiles ?? new Set<string>();
+  const readMeta = options.readMeta ?? new Map<string, FileReadMeta>();
+
+  const recordReadState = async (
+    relativePath: string,
+    absolutePath: string,
+  ): Promise<void> => {
+    readFiles.add(relativePath);
+    try {
+      const fileStats = await stat(absolutePath);
+      readMeta.set(relativePath, {
+        mtimeMs: fileStats.mtimeMs,
+        size: fileStats.size,
+        updatedAt: Date.now(),
+      });
+    } catch {
+      readMeta.set(relativePath, {
+        mtimeMs: 0,
+        size: 0,
+        updatedAt: Date.now(),
+      });
+    }
+  };
 
   const requestApproval = async (request: ApprovalRequest): Promise<boolean> => {
     if (mode === 'auto') {
@@ -184,7 +345,7 @@ export function createAgentTools(
     }),
 
     read_file: tool({
-      description: `Read a UTF-8 text file. Output is capped at ${MAX_READ_CHARS} characters.`,
+      description: `Read a UTF-8 text file. Output is capped at ${MAX_READ_CHARS} characters. Required before calling edit_file on a path.`,
       inputSchema: z.object({
         path: z
           .string()
@@ -203,6 +364,8 @@ export function createAgentTools(
           }
 
           const content = await readFile(safe.resolved, 'utf8');
+          await recordReadState(safe.relativePath, safe.resolved);
+
           const truncated = content.length > MAX_READ_CHARS;
           return {
             ok: true as const,
@@ -222,9 +385,62 @@ export function createAgentTools(
       },
     }),
 
+    search_code: tool({
+      description: `Search text across workspace files (case-insensitive substring). Returns up to ${MAX_SEARCH_MATCHES} "file:line: snippet" matches while respecting safety blocklists.`,
+      inputSchema: z.object({
+        query: z
+          .string()
+          .min(1)
+          .describe('Text substring to search for (case-insensitive).'),
+        dir: z
+          .string()
+          .default('.')
+          .describe('Directory path relative to the workspace root.'),
+        filePattern: z
+          .string()
+          .optional()
+          .describe('Optional glob filter (e.g. "*.ts", "*.js", "src/**/*.ts").'),
+      }),
+      execute: async ({ query, dir, filePattern }) => {
+        try {
+          const safe = await resolveSafePath(cwd, dir);
+          if (!safe.ok) {
+            return { ok: false as const, error: safe.error };
+          }
+          const sensitive = checkSensitivePath(safe.relativePath);
+          if (sensitive.blocked) {
+            return { ok: false as const, error: sensitive.reason };
+          }
+
+          const state: SearchState = { matches: [], truncated: false };
+          await searchDirectory(
+            cwd,
+            safe.resolved,
+            query.toLowerCase(),
+            filePattern,
+            state,
+          );
+
+          return {
+            ok: true as const,
+            query,
+            dir,
+            count: state.matches.length,
+            truncated: state.truncated,
+            matches: state.matches,
+          };
+        } catch (err) {
+          return {
+            ok: false as const,
+            error: formatError(err),
+          };
+        }
+      },
+    }),
+
     edit_file: tool({
       description:
-        'Apply an exact search-and-replace patch to an existing file. The search block must match exactly once. Creates a backup in .agent-backup/ before writing.',
+        'Apply a search-and-replace patch to an existing file you have already read with read_file. Uses 3-tier matching (exact, whitespace-normalized, then closest-line hint error) and saves a backup in .agent-backup/.',
       inputSchema: z.object({
         path: z
           .string()
@@ -233,7 +449,7 @@ export function createAgentTools(
         search: z
           .string()
           .min(1)
-          .describe('Exact existing text block to replace (must appear once).'),
+          .describe('Existing text block to replace (must match uniquely).'),
         replace: z
           .string()
           .describe('Replacement text for the matched block.'),
@@ -256,29 +472,31 @@ export function createAgentTools(
             return { ok: false as const, error: sensitive.reason };
           }
 
-          const original = await readFile(safe.resolved, 'utf8');
-          const firstIndex = original.indexOf(search);
-
-          if (firstIndex === -1) {
+          if (!readFiles.has(safe.relativePath)) {
             return {
               ok: false as const,
-              error: `Search block not found in "${safe.relativePath}". Ensure exact whitespace and indentation match.`,
+              error: `Error: You must call read_file on ${safe.relativePath} before editing it.`,
             };
           }
 
-          const secondIndex = original.indexOf(search, firstIndex + search.length);
-          if (secondIndex !== -1) {
-            return {
-              ok: false as const,
-              error: `Search block matched multiple locations in "${safe.relativePath}". Provide more surrounding context so it matches once.`,
-            };
+          const original = await readFile(safe.resolved, 'utf8');
+          const matchResult = applyFuzzyEdit(
+            safe.relativePath,
+            original,
+            search,
+            replace,
+          );
+          if (!matchResult.ok) {
+            return { ok: false as const, error: matchResult.error };
           }
 
           if (mode === 'ask') {
+            const tierLabel =
+              matchResult.tier === 'exact' ? 'exact' : 'fuzzy whitespace';
             const approved = await requestApproval({
               toolName: 'edit_file',
               target: safe.relativePath,
-              preview: `replace "${truncatePreview(search)}" -> "${truncatePreview(replace)}"`,
+              preview: `[${tierLabel} @ line ${matchResult.lineNumber}] replace "${truncatePreview(search)}" -> "${truncatePreview(replace)}"`,
             });
             if (!approved) {
               return {
@@ -294,17 +512,16 @@ export function createAgentTools(
             safe.resolved,
           );
 
-          const updated =
-            original.slice(0, firstIndex) +
-            replace +
-            original.slice(firstIndex + search.length);
+          await writeFile(safe.resolved, matchResult.updated, 'utf8');
+          await recordReadState(safe.relativePath, safe.resolved);
 
-          await writeFile(safe.resolved, updated, 'utf8');
           return {
             ok: true as const,
             path: safe.relativePath,
+            tier: matchResult.tier,
+            lineNumber: matchResult.lineNumber,
             backupId: backup.id,
-            message: `Updated "${safe.relativePath}" (replaced ${search.length} chars with ${replace.length} chars; backup saved).`,
+            message: `Updated "${safe.relativePath}" via ${matchResult.tier} match at line ${matchResult.lineNumber} (backup saved).`,
           };
         } catch (err) {
           return {
@@ -317,7 +534,7 @@ export function createAgentTools(
 
     run_command: tool({
       description:
-        'Run a shell command in the workspace root (60s timeout, CI=true, PAGER=cat).',
+        'Run a shell command in the workspace root (60s timeout, CI=true, PAGER=cat, head/tail output cap at 8,000 chars).',
       inputSchema: z.object({
         command: z.string().min(1).describe('Shell command to execute.'),
       }),

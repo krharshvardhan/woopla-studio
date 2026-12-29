@@ -28,8 +28,9 @@ woopla-studio/
 ├── src/                # Core TypeScript source modules
 │   ├── model.ts        # Unified provider/model factory (Phase 1)
 │   ├── safety.ts       # Modes, path lock, blocklist, backups, loop breaker (Phase 2)
-│   ├── tools.ts        # Orthogonal Zod-typed agent tools (Phase 1, guarded Phase 2)
-│   └── index.ts        # CLI entrypoint & readline loop (Phase 1–2)
+│   ├── resilience.ts   # 3-tier fuzzy edit matcher, shell cap, glob filter (Phase 3)
+│   ├── tools.ts        # 5 Zod-typed agent tools (Phase 1–3)
+│   └── index.ts        # CLI entrypoint & readline loop (Phase 1–3)
 └── test-repo/          # Safe JS calculator sandbox with 2 intentional bugs & failing test.js
 ```
 
@@ -45,8 +46,8 @@ woopla-studio/
 ## Roadmap & Status
 - **Phase 0 — Foundations:** `AGENTS.md`, TS project setup, dependencies, `bin` entry for `woopla`, `.env.example`, `.gitignore`, and `test-repo/` sandbox. *(Done — verified)*
 - **Phase 1 — Core Engine:** `src/model.ts`, `src/tools.ts`, `src/index.ts`. *(Done — verified & pushed)*
-- **Phase 2 — Safety & Undo:** Permission modes (`read-only`, `ask`, `auto`), hidden backups & `/undo`, blocklist, path lock, loop breaker. *(Done — awaiting approval)*
-- **Phase 3 — Multi-Model Resilience:** 3-tier fuzzy `edit_file`, read-before-edit guard, shell output truncation, `search_code` tool. *(Not started)*
+- **Phase 2 — Safety & Undo:** Permission modes (`read-only`, `ask`, `auto`), hidden backups & `/undo`, blocklist, path lock, loop breaker. *(Done — verified & pushed)*
+- **Phase 3 — Multi-Model Resilience:** 3-tier fuzzy `edit_file`, read-before-edit guard, shell output truncation, `search_code` tool. *(Done — awaiting approval)*
 - **Phase 4 — Memory, Context & Cost:** Auto-load `AGENTS.md`, cache-friendly static prompt layout, token/cost tracking, auto-compaction. *(Not started)*
 - **Phase 5 — Differentiators:** Role-based model routing (`planner`, `explorer`, `coder`, `summarizer`), `429` rate-limit failover. *(Not started)*
 - **Phase 6 — Polish & Productization:** Ink TUI, first-run wizard (`~/.woopla/config.json`), npm packaging (`woopla-studio`). *(Not started)*
@@ -67,3 +68,8 @@ woopla-studio/
 - `src/safety.ts`: Exports `EXECUTION_MODES`, `normalizeExecutionMode`, `resolveSafePath` (path-traversal & symlink-escape lock), `checkSensitivePath` (blocks `.env`, `.env.*` except `.env.example`, `.ssh/`, `.git/config`, `*.pem`, `id_rsa`), `BackupManager` (`.agent-backup/` + `manifest.json` stack, max 50 entries, `undo()`), and `LoopBreaker` (trips after 3 identical consecutive errors).
 - `src/tools.ts`: Accepts `{ mode, confirm, backupManager }`. Enforces `read-only` blocks, `ask` approval prompts (fail-closed if no `confirm` callback), path lock, hard blocklist, and pre-edit backup snapshots. Validates unique matches before prompting or backing up.
 - `src/index.ts`: Adds `--mode <read-only|ask|auto>`, `Approve? (y/n)` terminal prompt, `/undo`, and `LoopBreaker` integrated via `stopWhen: [stepCountIs(15), () => trippedStatus !== null]`.
+
+## Phase 3 Module Notes
+- `src/resilience.ts`: Exports `applyFuzzyEdit` (Tier 1 exact → Tier 2 EOL/trailing-space & flexible-indentation match with re-indentation → Tier 3 closest-line hint error), `truncateShellOutput` (`8_000` cap preserving `3_000` head + `4_000` tail), and `matchFilePattern` (zero-dependency glob filter).
+- `src/tools.ts`: Now provides 5 tools (`list_files`, `read_file`, `search_code`, `edit_file`, `run_command`). Enforces session `readFiles` guard (`Error: You must call read_file on <path> before editing it.`), refreshes `readMeta` after edits, caps shell output, and adds `search_code` (`file:line: snippet`, max 50 matches, blocklist/ignore aware).
+- `src/index.ts`: Wires shared `readFiles`/`readMeta` state (reset on `/clear`), adds `search_code` to `SYSTEM_PROMPT`, and formats search/truncation summaries.
