@@ -86,13 +86,13 @@ export async function exchangeOpenRouterCode(
     body: JSON.stringify({
       code: options.code,
       code_verifier: options.verifier,
-      code_challenge_method: 'S256',
     }),
   });
 
   if (!response.ok) {
+    const errorBody = (await response.text().catch(() => '')).trim();
     throw new Error(
-      `OpenRouter key exchange failed (HTTP ${response.status}).`,
+      `OpenRouter key exchange failed (HTTP ${response.status})${errorBody ? `: ${errorBody}` : '.'}`,
     );
   }
 
