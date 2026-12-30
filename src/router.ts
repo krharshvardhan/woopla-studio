@@ -265,42 +265,79 @@ export class ModelRouter {
     return chain;
   }
 
-  formatRoles(ollamaModels: readonly string[] = []): string {
+  formatRoles(
+    ollamaModels: readonly string[] = [],
+    openrouterFreeModels: readonly string[] = ['openrouter/free'],
+  ): string {
+    const tierBadge = (provider: ModelChoice, modelId: string): string => {
+      if (provider === 'ollama') {
+        return '[LOCAL - FREE]';
+      }
+      if (
+        provider === 'gemini' ||
+        provider === 'groq' ||
+        (provider === 'openrouter' &&
+          (modelId === 'openrouter/free' || modelId.includes(':free')))
+      ) {
+        return '[FREE]';
+      }
+      return '[PAID - BYOK]';
+    };
+
     const lines = ['Role-Based Model Routing:'];
     for (const role of MODEL_ROLES) {
       const provider = this.roles[role];
       const info = resolveModelInfo(provider);
       const status = isProviderConfigured(provider) ? 'ready' : 'missing key';
+      const badge = tierBadge(provider, info.modelId);
       const paddedRole = role.padEnd(11);
       lines.push(
-        `  ${paddedRole} -> ${info.provider} (${info.modelId}) [${status}] — ${ROLE_DESCRIPTIONS[role]}`,
+        `  ${paddedRole} -> ${info.provider} (${info.modelId}) ${badge} [${status}] — ${ROLE_DESCRIPTIONS[role]}`,
       );
     }
 
     lines.push('');
-    lines.push('Recommended Zero-Cost Defaults:');
     const orStatus = isProviderConfigured('openrouter')
       ? 'connected'
-      : 'run /setup to sign in via OAuth PKCE';
-    lines.push(`  openrouter  -> openrouter/free [:free dynamic] (${orStatus})`);
+      : 'run /setup to sign in';
+    const freeList =
+      openrouterFreeModels.length > 0
+        ? openrouterFreeModels
+        : ['openrouter/free'];
+    lines.push(`OpenRouter Free Models (${orStatus}):`);
+    for (const id of freeList) {
+      lines.push(`  - ${id} [FREE]`);
+    }
+
+    lines.push('');
+    lines.push('Local Ollama Models:');
     if (ollamaModels.length > 0) {
       for (const name of ollamaModels) {
-        lines.push(`  ollama      -> ${name} [LOCAL - FREE]`);
+        lines.push(`  - ${name} [LOCAL - FREE]`);
       }
     } else {
       lines.push(
-        `  ollama      -> ${resolveModelInfo('ollama').modelId} [LOCAL - FREE] (not currently detected)`,
+        `  - ${resolveModelInfo('ollama').modelId} [LOCAL - FREE] (not currently detected)`,
       );
     }
 
-    const byokExtras: readonly ModelChoice[] = ['gemini', 'groq', 'claude', 'gpt'];
-    const byokLine = byokExtras
-      .map((p) => `${p}${isProviderConfigured(p) ? ' (key set)' : ''}`)
-      .join(', ');
-    lines.push(`Optional BYOK extras: ${byokLine}`);
+    lines.push('');
+    lines.push('Other Providers:');
+    const extras: Array<{ provider: ModelChoice; badge: string }> = [
+      { provider: 'gemini', badge: '[FREE]' },
+      { provider: 'groq', badge: '[FREE]' },
+      { provider: 'claude', badge: '[PAID - BYOK]' },
+      { provider: 'gpt', badge: '[PAID - BYOK]' },
+    ];
+    for (const item of extras) {
+      const keyState = isProviderConfigured(item.provider)
+        ? 'key set'
+        : 'not configured';
+      lines.push(`  - ${item.provider.padEnd(7)} ${item.badge} (${keyState})`);
+    }
 
     const activeChain = this.getFallbackChain(this.roles.coder);
-    lines.push(`Fallback chain (from coder): ${activeChain.join(' -> ')}`);
+    lines.push(`\nFallback chain (from coder): ${activeChain.join(' -> ')}`);
     return lines.join('\n');
   }
 

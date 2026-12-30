@@ -12,7 +12,10 @@ import {
   runSetupWizard,
   type WooplaConfig,
 } from './config.js';
-import { detectOllamaModels } from './onboarding.js';
+import {
+  detectOllamaModels,
+  fetchOpenRouterFreeModels,
+} from './onboarding.js';
 import {
   buildSystemPrompt,
   compactMessages,
@@ -338,8 +341,13 @@ async function runPlainSession(ctx: SessionContext): Promise<void> {
       }
 
       if (input === '/models') {
-        const ollama = await detectOllamaModels();
-        console.log(`${ctx.router.formatRoles(ollama.models)}\n`);
+        const [ollama, openrouterFree] = await Promise.all([
+          detectOllamaModels(),
+          fetchOpenRouterFreeModels(),
+        ]);
+        console.log(
+          `${ctx.router.formatRoles(ollama.models, openrouterFree.models)}\n`,
+        );
         continue;
       }
 
@@ -546,10 +554,13 @@ async function runInkSession(ctx: SessionContext): Promise<void> {
     }
 
     if (input === '/models') {
-      const ollama = await detectOllamaModels();
+      const [ollama, openrouterFree] = await Promise.all([
+        detectOllamaModels(),
+        fetchOpenRouterFreeModels(),
+      ]);
       callbacks.addEntry({
         kind: 'system',
-        text: ctx.router.formatRoles(ollama.models),
+        text: ctx.router.formatRoles(ollama.models, openrouterFree.models),
       });
       return;
     }

@@ -32,8 +32,9 @@ woopla-studio/
 │   ├── cost.ts         # Token/cost tracker & context limits (Phase 4)
 │   ├── context.ts      # AGENTS.md loader, static prompt, compaction (Phase 4)
 │   ├── router.ts       # Role-based routing & 429 rate-limit failover (Phase 5)
-│   ├── config.ts       # Local ~/.woopla/config.json & setup wizard (Phase 6+)
-│   ├── onboarding.ts   # OpenRouter OAuth PKCE & Ollama auto-discovery (Phase 6+)
+│   ├── auth.ts         # OpenRouter OAuth PKCE flow (localhost:4321 + fallback)
+│   ├── config.ts       # Local ~/.woopla/config.json & numbered setup wizard
+│   ├── onboarding.ts   # Ollama auto-discovery & OpenRouter live :free models
 │   ├── tools.ts        # 5 Zod-typed agent tools (Phase 1–3, diff preview Phase 6)
 │   ├── ui/             # Ink + React terminal UI (Phase 6)
 │   │   ├── diff.ts     # Compact inline diff line builder
@@ -92,8 +93,9 @@ woopla-studio/
 - `src/index.ts`: Adds `/models`, `/model <role> <provider>`, and wraps `generateText` in `router.runWithFailover(...)` with live `[Failover]` logging while preserving conversation history and tool state.
 
 ## Phase 6 Module Notes
-- `src/config.ts`: Exports `wooplaConfigSchema`, `getConfigPath`, `configExists`, `loadConfig`, `saveConfig`, `applyConfigToEnv`, and `runSetupWizard` storing local user preferences (including optional `openrouterApiKey` and `ollamaModel`) at `~/.woopla/config.json`.
-- `src/onboarding.ts`: Exports `generatePkcePair`, `buildOpenRouterAuthUrl`, `exchangeOpenRouterCode`, `signInWithOpenRouter` (OAuth PKCE with temporary localhost callback server), and `detectOllamaModels` (`http://localhost:11434/api/tags` probe for `[LOCAL - FREE]` models).
+- `src/auth.ts`: Exports `generatePkcePair`, `buildOpenRouterAuthUrl`, `exchangeOpenRouterCode`, `signInWithOpenRouter` (OAuth PKCE with temporary `http://localhost:4321/callback` server and automatic free-port fallback).
+- `src/config.ts`: Exports `wooplaConfigSchema`, `getConfigPath`, `configExists`, `loadConfig`, `saveConfig` (`mode: 0o600`), `applyConfigToEnv`, and numbered `runSetupWizard` (OpenRouter PKCE, Local Ollama, manual BYOK key) saved to `~/.woopla/config.json`.
+- `src/onboarding.ts`: Exports `detectOllamaModels` (`http://localhost:11434/api/tags` probe) and `fetchOpenRouterFreeModels` (live `https://openrouter.ai/api/v1/models` filter with `openrouter/free` fallback); re-exports `src/auth.ts`.
 - `src/ui/diff.ts`: Exports `buildDiffLines` generating compact unified-style `context` / `removed` / `added` lines for `edit_file` inline colored diffs.
 - `src/ui/App.tsx`: Ink + React terminal UI with compact status header (model, mode, live token/cost), styled message feed, collapsible tool-call indicators (`Ctrl+O`), green/red inline diffs, and single-keypress `y/n` approval prompts.
 - `src/index.ts`: Bumped to `1.0.0`, loads `~/.woopla/config.json` defaults, runs first-run setup wizard when missing, adds `/setup` and `--plain` (plus automatic non-TTY fallback), and accepts optional positional provider shorthand (`woopla --plain gemini`).

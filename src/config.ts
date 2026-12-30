@@ -3,12 +3,9 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import type { Interface as ReadlineInterface } from 'node:readline/promises';
 import { z } from 'zod';
+import { signInWithOpenRouter, type OpenRouterOAuthOptions } from './auth.js';
 import { isModelChoice, SUPPORTED_MODELS, type ModelChoice } from './model.js';
-import {
-  detectOllamaModels,
-  signInWithOpenRouter,
-  type OpenRouterOAuthOptions,
-} from './onboarding.js';
+import { detectOllamaModels } from './onboarding.js';
 import { DEFAULT_FALLBACK_CHAIN, MODEL_ROLES, type ModelRole } from './router.js';
 import {
   EXECUTION_MODES,
@@ -30,11 +27,21 @@ const rolesSchema = z
   })
   .partial();
 
+const apiKeysSchema = z
+  .object({
+    gemini: z.string().min(1).optional(),
+    groq: z.string().min(1).optional(),
+    claude: z.string().min(1).optional(),
+    gpt: z.string().min(1).optional(),
+  })
+  .partial();
+
 export const wooplaConfigSchema = z.object({
   version: z.literal(1).default(1),
   defaultProvider: modelChoiceSchema.default('openrouter'),
   defaultMode: executionModeSchema.default('ask'),
   openrouterApiKey: z.string().min(1).optional(),
+  apiKeys: apiKeysSchema.optional(),
   ollamaModel: z.string().min(1).optional(),
   roles: rolesSchema.optional(),
   fallbackChain: z
@@ -44,6 +51,15 @@ export const wooplaConfigSchema = z.object({
 });
 
 export type WooplaConfig = z.infer<typeof wooplaConfigSchema>;
+
+type ManualProvider = 'gemini' | 'groq' | 'claude' | 'gpt';
+
+const MANUAL_KEY_ENV: Record<ManualProvider, string> = {
+  gemini: 'GEMINI_API_KEY',
+  groq: 'GROQ_API_KEY',
+  claude: 'ANTHROPIC_API_KEY',
+  gpt: 'OPENAI_API_KEY',
+};
 
 export function getConfigPath(homeDir: string = homedir()): string {
   return path.join(homeDir, CONFIG_DIR_NAME, CONFIG_FILE_NAME);
@@ -88,7 +104,7 @@ export async function saveConfig(
   await writeFile(
     configPath,
     `${JSON.stringify(validated, null, 2)}\n`,
-    'utf8',
+    { encoding: 'utf8', mode: 0o600 },
   );
   return configPath;
 }
@@ -106,6 +122,16 @@ export function applyConfigToEnv(config: WooplaConfig | null): void {
   }
   if (config.ollamaModel && !process.env.OLLAMA_MODEL?.trim()) {
     process.env.OLLAMA_MODEL = config.ollamaModel;
+  }
+  if (config.apiKeys) {
+    for (const [provider, envVar] of Object.entries(MANUAL_KEY_ENV) as Array<
+      [ManualProvider, string]
+    >) {
+      const savedKey = config.apiKeys[provider];
+      if (savedKey && !process.env[envVar]?.trim()) {
+        process.env[envVar] = savedKey;
+      }
+    }
   }
 }
 
@@ -128,10 +154,10 @@ export interface SetupWizardOptions {
 }
 
 /**
- * Interactive first-run / `/setup` wizard offering:
- *   1. Sign in with OpenRouter (OAuth PKCE — zero copy-paste, `:free` models)
- *   2. Auto-detected local Ollama `[LOCAL - FREE]` models
- *   3. Optional manual BYOK providers (gemini, groq, claude, gpt)
+ * Clean numbered first-run / `/setup` wizard:
+ *   1. Sign in with OpenRouter (Recommended — 1 click, free + paid models)
+ *   2. Use Local Ollama (Free, offline — show auto-detected models)
+ *   3. Enter an API key manually (Gemini, Groq, Claude, or GPT)
  */
 export async function runSetupWizard(
   options: SetupWizardOptions,
@@ -141,36 +167,27 @@ export async function runSetupWizard(
   const oauthFn = options.oauthSignIn ?? signInWithOpenRouter;
   const fallbackMode: ExecutionMode = defaults?.defaultMode ?? 'ask';
 
-  console.log('\nWelcome to Woopla Studio — Zero-Friction Setup');
-  console.log(`Preferences will be saved locally to ${getConfigPath(homeDir)}\n`);
+  console.log('\nWelcome to Woopla Studio — Setup');
+  console.log(`Preferences are saved locally to ${getConfigPath(homeDir)}\n`);
 
   const ollama = await detectFn();
   if (ollama.reachable && ollama.models.length > 0) {
     console.log(
-      `Detected local Ollama with ${ollama.models.length} installed model(s) [LOCAL - FREE]:`,
+      `Auto-detected local Ollama (${ollama.models.length} model(s) ready [LOCAL - FREE]):`,
     );
     for (const name of ollama.models) {
       console.log(`  - ${name} [LOCAL - FREE]`);
     }
     console.log('');
-  } else if (ollama.reachable) {
-    console.log(
-      'Detected local Ollama running, but no models are installed yet (e.g. `ollama pull qwen2.5-coder:7b`).\n',
-    );
   }
 
-  console.log('Choose your default setup:');
-  console.log(
-    '  1. Sign in with OpenRouter  (OAuth PKCE — unlocks openrouter/free, no copy-paste)',
-  );
+  console.log('1. Sign in with OpenRouter (Recommended — 1 click, free + paid models)');
   console.log(
     ollama.models.length > 0
-      ? `  2. Use local Ollama         [LOCAL - FREE] (${ollama.models.length} installed)`
-      : '  2. Use local Ollama         [LOCAL - FREE] (requires Ollama running locally)',
+      ? `2. Use Local Ollama (Free, offline — ${ollama.models.length} model(s) detected)`
+      : '2. Use Local Ollama (Free, offline — auto-detects localhost:11434)',
   );
-  console.log(
-    '  3. Manual BYOK provider     (optional: gemini | groq | claude | gpt)\n',
-  );
+  console.log('3. Enter an API key manually (Gemini, Groq, Claude, or GPT)\n');
 
   const choiceRaw = (await rl.question('Select option [1]: ')).trim().toLowerCase();
   const choice = choiceRaw || '1';
@@ -178,6 +195,7 @@ export async function runSetupWizard(
   let defaultProvider: ModelChoice = defaults?.defaultProvider ?? 'openrouter';
   let openrouterApiKey = defaults?.openrouterApiKey;
   let ollamaModel = defaults?.ollamaModel;
+  const apiKeys = { ...(defaults?.apiKeys ?? {}) };
 
   if (choice === '1' || choice === 'openrouter') {
     defaultProvider = 'openrouter';
@@ -194,15 +212,15 @@ export async function runSetupWizard(
       });
       openrouterApiKey = apiKey;
       process.env.OPENROUTER_API_KEY = apiKey;
-      console.log('OpenRouter connected! Key saved locally to ~/.woopla/config.json.');
+      console.log('OpenRouter connected! Saved securely to ~/.woopla/config.json.');
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       console.warn(`\nOpenRouter sign-in failed: ${message}`);
-      console.warn('You can retry anytime with `/setup` or switch to Ollama/BYOK.\n');
+      console.warn('Retry anytime with `/setup`, or use Ollama / manual key.\n');
       if (ollama.models.length > 0) {
         defaultProvider = 'ollama';
         ollamaModel = ollama.models[0];
-        console.log(`Falling back to local Ollama model: ${ollamaModel} [LOCAL - FREE]`);
+        console.log(`Falling back to local Ollama: ${ollamaModel} [LOCAL - FREE]`);
       }
     }
   } else if (choice === '2' || choice === 'ollama') {
@@ -239,17 +257,41 @@ export async function runSetupWizard(
       ? choice
       : (
           await rl.question(
-            'Optional BYOK provider (gemini | groq | claude | gpt) [gemini]: ',
+            '\nChoose provider:\n  1. gemini\n  2. groq\n  3. claude\n  4. gpt\nSelect [1]: ',
           )
         )
           .trim()
-          .toLowerCase() || 'gemini';
+          .toLowerCase();
 
-    if (isModelChoice(manualChoice)) {
-      defaultProvider = manualChoice;
-      console.log(
-        `Selected "${defaultProvider}". Make sure its API key is set in your .env file.`,
-      );
+    const manualMap: Record<string, ManualProvider> = {
+      '': 'gemini',
+      '1': 'gemini',
+      '2': 'groq',
+      '3': 'claude',
+      '4': 'gpt',
+      gemini: 'gemini',
+      groq: 'groq',
+      claude: 'claude',
+      gpt: 'gpt',
+    };
+    const selected = manualMap[manualChoice];
+    if (selected) {
+      defaultProvider = selected;
+      const envVar = MANUAL_KEY_ENV[selected];
+      const existing = process.env[envVar]?.trim();
+      const promptLabel = existing
+        ? `Paste ${envVar} (press Enter to keep existing env key): `
+        : `Paste ${envVar} (saved locally to ~/.woopla/config.json): `;
+      const enteredKey = (await rl.question(promptLabel)).trim();
+      if (enteredKey) {
+        apiKeys[selected] = enteredKey;
+        process.env[envVar] = enteredKey;
+        console.log(`Saved ${envVar} locally.`);
+      } else if (!existing) {
+        console.log(
+          `No key entered. Set ${envVar} in your .env file or run /setup later.`,
+        );
+      }
     } else {
       console.log(
         `Unrecognized provider "${manualChoice}", defaulting to "openrouter".`,
@@ -289,6 +331,7 @@ export async function runSetupWizard(
     defaultProvider,
     defaultMode,
     ...(openrouterApiKey ? { openrouterApiKey } : {}),
+    ...(Object.keys(apiKeys).length > 0 ? { apiKeys } : {}),
     ...(ollamaModel ? { ollamaModel } : {}),
     roles,
     fallbackChain: buildFallbackChain(defaultProvider),
