@@ -35,6 +35,7 @@ woopla-studio/
 │   ├── auth.ts         # OpenRouter OAuth PKCE flow (localhost:4321 + fallback)
 │   ├── config.ts       # Local ~/.woopla/config.json & numbered setup wizard
 │   ├── onboarding.ts   # Ollama auto-discovery & OpenRouter live :free models
+│   ├── sessions.ts     # Per-repo session persistence & /resume (v1.1.0)
 │   ├── tools.ts        # 5 Zod-typed agent tools (Phase 1–3, diff preview Phase 6)
 │   ├── ui/             # Ink + React terminal UI (Phase 6)
 │   │   ├── diff.ts     # Compact inline diff line builder
@@ -98,4 +99,5 @@ woopla-studio/
 - `src/onboarding.ts`: Exports `detectOllamaModels` (`http://localhost:11434/api/tags` probe) and `fetchOpenRouterFreeModels` (live `https://openrouter.ai/api/v1/models` filter with `openrouter/free` fallback); re-exports `src/auth.ts`.
 - `src/ui/diff.ts`: Exports `buildDiffLines` generating compact unified-style `context` / `removed` / `added` lines for `edit_file` inline colored diffs.
 - `src/ui/App.tsx`: Ink + React terminal UI with compact status header (model, mode, live token/cost), styled message feed, collapsible tool-call indicators (`Ctrl+O`), green/red inline diffs, and single-keypress `y/n` approval prompts.
-- `src/index.ts`: Bumped to `1.0.0`, loads `~/.woopla/config.json` defaults, runs first-run setup wizard when missing, adds `/setup` and `--plain` (plus automatic non-TTY fallback), and accepts optional positional provider shorthand (`woopla --plain gemini`).
+- `src/index.ts`: Bumped to `1.1.0`, loads `~/.woopla/config.json` defaults, runs first-run setup wizard when missing, adds `/setup`, `/resume`, headless `woopla exec "<task>"` (exit `0`/`1`, clean stdout), and `--plain` (plus automatic non-TTY fallback).
+- `src/sessions.ts`: Exports `saveSession`, `listRepoSessions`, `loadSession`, `formatSessionList`, `createSessionId`, and `getRepoSessionsDir` storing per-repo conversation history & `readFiles` inside `~/.woopla/sessions/<repoHash>/` (capped at 30 sessions per repo).

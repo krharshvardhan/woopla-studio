@@ -47,6 +47,13 @@ import {
   type LoopBreakerStatus,
 } from './safety.js';
 import {
+  createSessionId,
+  formatSessionList,
+  listRepoSessions,
+  loadSession,
+  saveSession,
+} from './sessions.js';
+import {
   createAgentTools,
   type ApprovalRequest,
   type FileReadMeta,
@@ -55,7 +62,7 @@ import { App, type TurnCallbacks, type UiStats } from './ui/App.js';
 import type { DiffLine } from './ui/diff.js';
 
 const MAX_STEPS = 15;
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 
 interface CliOptions {
   modelChoice?: string;
@@ -63,6 +70,7 @@ interface CliOptions {
   plain: boolean;
   help: boolean;
   version: boolean;
+  execTask?: string;
 }
 
 function parseArgs(argv: string[]): CliOptions {
@@ -71,6 +79,7 @@ function parseArgs(argv: string[]): CliOptions {
   let plain = false;
   let help = false;
   let version = false;
+  let execTask: string | undefined;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -102,6 +111,47 @@ function parseArgs(argv: string[]): CliOptions {
       i += 1;
     } else if (arg?.startsWith('--mode=')) {
       modeRaw = arg.slice('--mode='.length);
+    } else if (arg === 'exec') {
+      // Collect remaining non-flag tokens (or flags before task) as the headless task
+      const taskParts: string[] = [];
+      for (let j = i + 1; j < argv.length; j += 1) {
+        const token = argv[j];
+        if (!token) {
+          continue;
+        }
+        if (token === '--model' || token === '-m') {
+          const next = argv[j + 1];
+          if (!next) {
+            throw new Error(`Flag ${token} requires a model choice.`);
+          }
+          modelChoice = next;
+          j += 1;
+        } else if (token.startsWith('--model=')) {
+          modelChoice = token.slice('--model='.length);
+        } else if (token === '--mode') {
+          const next = argv[j + 1];
+          if (!next) {
+            throw new Error(`Flag ${token} requires a mode.`);
+          }
+          modeRaw = next;
+          j += 1;
+        } else if (token.startsWith('--mode=')) {
+          modeRaw = token.slice('--mode='.length);
+        } else if (token === '--help' || token === '-h') {
+          help = true;
+        } else if (token === '--plain') {
+          plain = true;
+        } else {
+          taskParts.push(token);
+        }
+      }
+      execTask = taskParts.join(' ').trim();
+      if (!help && !execTask) {
+        throw new Error(
+          'Usage: woopla exec [--model <provider>] [--mode <mode>] "<task>"',
+        );
+      }
+      break;
     } else if (arg && !arg.startsWith('-') && isModelChoice(arg.toLowerCase())) {
       // Allow shorthand such as `woopla --plain gemini`
       modelChoice = arg.toLowerCase();
@@ -112,7 +162,7 @@ function parseArgs(argv: string[]): CliOptions {
     }
   }
 
-  return { modelChoice, modeRaw, plain, help, version };
+  return { modelChoice, modeRaw, plain, help, version, execTask };
 }
 
 function printHelp(): void {
@@ -120,6 +170,7 @@ function printHelp(): void {
 
 Usage:
   woopla [options] [provider]
+  woopla exec [options] "<task>"
 
 Options:
   -m, --model <provider>  Model provider (${SUPPORTED_MODELS.join(' | ')})
@@ -128,9 +179,14 @@ Options:
   -v, --version           Print version and exit
   -h, --help              Show this help message
 
+Headless / CI mode:
+  woopla exec "Explain package.json"
+  woopla exec --mode auto "Fix test.js"
+
 In-session commands:
   /models                 Show role-based model routing & fallback chain
   /model <role> <prov>    Swap a role's provider mid-session (${MODEL_ROLES.join(' | ')})
+  /resume                 List and restore a previous session for this repo
   /undo                   Restore the last edited file from .agent-backup/
   /cost                   Show session token usage, estimated cost, and tool calls
   /compact                Summarize older turns to free context window
@@ -255,6 +311,150 @@ interface SessionContext {
   readMeta: Map<string, FileReadMeta>;
   messages: ModelMessage[];
   savedConfig: WooplaConfig | null;
+  sessionId: string;
+  sessionCreatedAt: string;
+}
+
+async function persistSession(ctx: SessionContext): Promise<void> {
+  if (ctx.messages.length === 0) {
+    return;
+  }
+  const coder = ctx.router.getAllRoles().coder;
+  try {
+    await saveSession(ctx.cwd, {
+      id: ctx.sessionId,
+      model: `${coder.provider}:${coder.modelId}`,
+      createdAt: ctx.sessionCreatedAt,
+      messages: ctx.messages,
+      readFiles: ctx.readFiles,
+    });
+  } catch {
+    // Session persistence should never crash an active agent turn
+  }
+}
+
+async function restoreSessionByIndex(
+  ctx: SessionContext,
+  indexOneBased: number,
+): Promise<{ ok: true; message: string } | { ok: false; message: string }> {
+  const summaries = await listRepoSessions(ctx.cwd);
+  const chosen = summaries[indexOneBased - 1];
+  if (!chosen) {
+    return {
+      ok: false,
+      message: `Invalid session number "${indexOneBased}". Use /resume to list valid sessions.`,
+    };
+  }
+
+  const loaded = await loadSession(ctx.cwd, chosen.id);
+  if (!loaded) {
+    return {
+      ok: false,
+      message: `Failed to load session "${chosen.id}".`,
+    };
+  }
+
+  ctx.sessionId = loaded.id;
+  ctx.sessionCreatedAt = loaded.createdAt;
+  ctx.messages.splice(0, ctx.messages.length, ...loaded.messages);
+  ctx.readFiles.clear();
+  for (const filePath of loaded.readFiles) {
+    ctx.readFiles.add(filePath);
+  }
+  ctx.readMeta.clear();
+  ctx.loopBreaker.reset();
+
+  return {
+    ok: true,
+    message: `Resumed session "${loaded.title}" (${loaded.messages.length} msg(s), ${loaded.readFiles.length} read file(s)).`,
+  };
+}
+
+async function runExecSession(
+  ctx: SessionContext,
+  task: string,
+): Promise<number> {
+  const tools = createAgentTools(ctx.cwd, {
+    mode: ctx.mode,
+    backupManager: ctx.backupManager,
+    readFiles: ctx.readFiles,
+    readMeta: ctx.readMeta,
+  });
+
+  ctx.messages.push({ role: 'user', content: task });
+  ctx.loopBreaker.reset();
+  let trippedStatus: LoopBreakerStatus | null = null;
+  const activeRole = selectRoleForInput(task);
+
+  try {
+    const routed = await ctx.router.runWithFailover({
+      role: activeRole,
+      onFailover: (event) => {
+        console.error(
+          event.sameProviderRetry
+            ? `[Failover] ${event.from} hit 429 rate limit -> retrying (attempt ${event.attempt}/${event.maxAttempts})...`
+            : `[Failover] ${event.from} hit 429 rate limit -> switching to ${event.to}...`,
+        );
+      },
+      task: async (activeModel) => {
+        return generateText({
+          model: activeModel,
+          system: ctx.systemPrompt,
+          messages: ctx.messages,
+          tools,
+          stopWhen: [stepCountIs(MAX_STEPS), () => trippedStatus !== null],
+          onStepFinish: (step) => {
+            ctx.costTracker.recordStep(step.usage, step.toolCalls.length);
+            for (const call of step.toolCalls) {
+              console.error(
+                `[tool] ${call.toolName}(${formatCompactJson(call.input)})`,
+              );
+            }
+            for (const res of step.toolResults) {
+              console.error(
+                `[result] ${res.toolName} -> ${formatToolResultSummary(res.output)}`,
+              );
+              const record =
+                typeof res.output === 'object' && res.output !== null
+                  ? (res.output as Record<string, unknown>)
+                  : null;
+              if (record?.denied === true) {
+                continue;
+              }
+              const status = ctx.loopBreaker.recordResult(
+                res.toolName,
+                extractToolError(res.output),
+              );
+              if (status.tripped) {
+                trippedStatus = status;
+              }
+            }
+          },
+        });
+      },
+    });
+
+    const result = routed.value;
+    ctx.messages.push(...result.response.messages);
+    await persistSession(ctx);
+
+    if (trippedStatus !== null) {
+      const tripped = trippedStatus as LoopBreakerStatus;
+      console.error(
+        `[loop-breaker] Stopped after ${tripped.count} identical consecutive errors from "${tripped.toolName}": ${tripped.error}`,
+      );
+      return 1;
+    }
+
+    if (result.text.trim()) {
+      console.log(result.text.trim());
+    }
+    return 0;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`[error] ${message}`);
+    return 1;
+  }
 }
 
 async function runPlainSession(ctx: SessionContext): Promise<void> {
@@ -294,7 +494,7 @@ async function runPlainSession(ctx: SessionContext): Promise<void> {
     console.log(ctx.agentsMdNote);
   }
   console.log(
-    'Commands: "/models", "/model <role> <provider>", "/undo", "/cost", "/compact", "/setup", "/clear", or "exit".\n',
+    'Commands: "/models", "/model", "/resume", "/undo", "/cost", "/compact", "/setup", "/clear", or "exit".\n',
   );
 
   try {
@@ -320,7 +520,52 @@ async function runPlainSession(ctx: SessionContext): Promise<void> {
         ctx.readFiles.clear();
         ctx.readMeta.clear();
         ctx.loopBreaker.reset();
+        ctx.sessionId = createSessionId();
+        ctx.sessionCreatedAt = new Date().toISOString();
         console.log('Conversation cleared.\n');
+        continue;
+      }
+
+      if (input === '/resume' || input.startsWith('/resume ')) {
+        const arg = input.slice('/resume'.length).trim();
+        if (arg) {
+          const parsedIndex = Number.parseInt(arg, 10);
+          if (!Number.isFinite(parsedIndex) || parsedIndex < 1) {
+            console.log('Usage: /resume [session-number]\n');
+          } else {
+            const restored = await restoreSessionByIndex(ctx, parsedIndex);
+            console.log(`${restored.message}\n`);
+          }
+          continue;
+        }
+
+        const summaries = await listRepoSessions(ctx.cwd);
+        console.log(formatSessionList(summaries));
+        if (summaries.length === 0) {
+          console.log('');
+          continue;
+        }
+        let pick = '';
+        try {
+          pick = (
+            await rl.question(
+              'Choose session number to resume (or Enter to cancel): ',
+            )
+          ).trim();
+        } catch {
+          pick = '';
+        }
+        if (!pick) {
+          console.log('');
+          continue;
+        }
+        const parsedIndex = Number.parseInt(pick, 10);
+        if (!Number.isFinite(parsedIndex) || parsedIndex < 1) {
+          console.log('Invalid selection.\n');
+          continue;
+        }
+        const restored = await restoreSessionByIndex(ctx, parsedIndex);
+        console.log(`${restored.message}\n`);
         continue;
       }
 
@@ -492,6 +737,7 @@ async function runPlainSession(ctx: SessionContext): Promise<void> {
 
           const result = routed.value;
           ctx.messages.push(...result.response.messages);
+          await persistSession(ctx);
 
           if (trippedStatus !== null) {
             const tripped = trippedStatus as LoopBreakerStatus;
@@ -542,6 +788,36 @@ async function runInkSession(ctx: SessionContext): Promise<void> {
       ctx.readFiles.clear();
       ctx.readMeta.clear();
       ctx.loopBreaker.reset();
+      ctx.sessionId = createSessionId();
+      ctx.sessionCreatedAt = new Date().toISOString();
+      return;
+    }
+
+    if (input === '/resume' || input.startsWith('/resume ')) {
+      const arg = input.slice('/resume'.length).trim();
+      if (!arg) {
+        const summaries = await listRepoSessions(ctx.cwd);
+        const listing = formatSessionList(summaries);
+        callbacks.addEntry({
+          kind: 'system',
+          text:
+            summaries.length > 0
+              ? `${listing}\nRun /resume <number> to restore a session.`
+              : listing,
+        });
+        return;
+      }
+
+      const parsedIndex = Number.parseInt(arg, 10);
+      if (!Number.isFinite(parsedIndex) || parsedIndex < 1) {
+        callbacks.addEntry({
+          kind: 'system',
+          text: 'Usage: /resume [session-number]',
+        });
+        return;
+      }
+      const restored = await restoreSessionByIndex(ctx, parsedIndex);
+      callbacks.addEntry({ kind: 'system', text: restored.message });
       return;
     }
 
@@ -727,6 +1003,7 @@ async function runInkSession(ctx: SessionContext): Promise<void> {
 
       const result = routed.value;
       ctx.messages.push(...result.response.messages);
+      await persistSession(ctx);
 
       if (trippedStatus !== null) {
         const tripped = trippedStatus as LoopBreakerStatus;
@@ -777,11 +1054,17 @@ async function main(): Promise<void> {
   }
 
   const isInteractiveTty = Boolean(stdin.isTTY && stdout.isTTY);
+  const isExecMode = options.execTask !== undefined;
   let savedConfig = await loadConfig();
   applyConfigToEnv(savedConfig);
 
   // First-run setup wizard when running interactively without ~/.woopla/config.json
-  if (isInteractiveTty && !options.plain && !(await configExists())) {
+  if (
+    !isExecMode &&
+    isInteractiveTty &&
+    !options.plain &&
+    !(await configExists())
+  ) {
     const wizardRl = createInterface({ input: stdin, output: stdout });
     try {
       savedConfig = await runSetupWizard({ rl: wizardRl });
@@ -839,9 +1122,14 @@ async function main(): Promise<void> {
     readMeta: new Map<string, FileReadMeta>(),
     messages: [],
     savedConfig,
+    sessionId: createSessionId(),
+    sessionCreatedAt: new Date().toISOString(),
   };
 
-  if (options.plain || !isInteractiveTty) {
+  if (isExecMode) {
+    const exitCode = await runExecSession(ctx, options.execTask ?? '');
+    process.exit(exitCode);
+  } else if (options.plain || !isInteractiveTty) {
     await runPlainSession(ctx);
   } else {
     await runInkSession(ctx);
