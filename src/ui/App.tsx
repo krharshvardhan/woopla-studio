@@ -224,9 +224,11 @@ export function App({
         borderStyle="round"
         borderColor="cyan"
         paddingX={1}
+        gap={2}
+        flexWrap="wrap"
         justifyContent="space-between"
       >
-        <Box gap={2}>
+        <Box gap={2} flexWrap="wrap">
           <Text bold color="cyan">
             {`Woopla Studio v${version}`}
           </Text>
@@ -235,7 +237,7 @@ export function App({
             {`mode: ${stats.mode}`}
           </Text>
         </Box>
-        <Box gap={2}>
+        <Box gap={2} flexShrink={0}>
           <Text dimColor>{`${stats.totalTokens.toLocaleString()} tok`}</Text>
           <Text color="green">{costText}</Text>
         </Box>
